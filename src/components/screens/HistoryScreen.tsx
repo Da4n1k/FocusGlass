@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { Trash2 } from 'lucide-react';
 import { useFocusStore } from '../../stores/useFocusStore';
 import {
   formatHistoryDateRu,
@@ -10,7 +11,15 @@ import {
 } from '../../services/sessionHistoryMetrics';
 
 export const HistoryScreen: React.FC = () => {
-  const { sessionHistory, exportSessionsCsv, openSessionSummary } = useFocusStore();
+  const { sessionHistory, exportSessionsCsv, clearSessionHistory, openSessionSummary } =
+    useFocusStore();
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    if (sessionHistory.length === 0 && confirmClear) {
+      setConfirmClear(false);
+    }
+  }, [sessionHistory.length, confirmClear]);
 
   const weeklyDays = React.useMemo(() => getWeeklyBarDays(sessionHistory), [sessionHistory]);
   const maxMinutes = Math.max(...weeklyDays.map((d) => d.minutes), 60);
@@ -38,28 +47,66 @@ export const HistoryScreen: React.FC = () => {
           </p>
         </div>
 
-        {/* Экспорт всех сессий */}
-        <button
-          onClick={() => exportSessionsCsv()}
-          className="h-[36px] px-[14px] rounded-[10px] bg-transparent hover:bg-white/[0.04] border border-white/[0.12] text-[14px] font-semibold text-[#C9D1E3] flex items-center gap-2 transition-colors cursor-pointer self-start shrink-0"
-        >
-          <svg className="w-[17px] h-[17px] text-[#C9D1E3] shrink-0" viewBox="0 0 17 17" fill="none">
-            <path
-              d="M 8.5 2.125 V 10.625 M 12.04 7.083 L 8.5 10.625 L 4.96 7.083"
-              stroke="currentColor"
-              strokeWidth="1.275"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M 3.54 14.875 H 13.46"
-              stroke="currentColor"
-              strokeWidth="1.275"
-              strokeLinecap="round"
-            />
-          </svg>
-          <span>Экспорт всех сессий</span>
-        </button>
+        {/* Действия: Экспорт и Очистка истории */}
+        <div className="flex flex-wrap items-center gap-2 self-start shrink-0">
+          {sessionHistory.length > 0 &&
+            (confirmClear ? (
+              <div className="flex items-center gap-1.5 h-[36px] px-2.5 rounded-[10px] bg-[#F87171]/[0.1] border border-[#F87171]/35">
+                <span className="text-[12px] font-medium text-[#FCA5A5] px-1">
+                  Удалить историю?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmClear(false);
+                    void clearSessionHistory();
+                  }}
+                  className="h-[26px] px-2.5 rounded-[7px] bg-[#F87171] hover:bg-[#FB8585] text-[#1A0808] text-[12px] font-semibold transition-colors cursor-pointer"
+                >
+                  Очистить
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="h-[26px] px-2 rounded-[7px] text-[#C9D1E3] hover:text-[#EEF1F8] hover:bg-white/[0.06] text-[12px] font-medium transition-colors cursor-pointer"
+                >
+                  Отмена
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClear(true)}
+                className="h-[36px] px-[14px] rounded-[10px] bg-transparent hover:bg-[#F87171]/[0.08] border border-white/[0.12] hover:border-[#F87171]/35 text-[14px] font-semibold text-[#A3ACC2] hover:text-[#FCA5A5] flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-[15px] h-[15px] shrink-0" />
+                <span>Очистить историю</span>
+              </button>
+            ))}
+
+          <button
+            type="button"
+            onClick={() => exportSessionsCsv()}
+            className="h-[36px] px-[14px] rounded-[10px] bg-transparent hover:bg-white/[0.04] border border-white/[0.12] text-[14px] font-semibold text-[#C9D1E3] flex items-center gap-2 transition-colors cursor-pointer"
+          >
+            <svg className="w-[17px] h-[17px] text-[#C9D1E3] shrink-0" viewBox="0 0 17 17" fill="none">
+              <path
+                d="M 8.5 2.125 V 10.625 M 12.04 7.083 L 8.5 10.625 L 4.96 7.083"
+                stroke="currentColor"
+                strokeWidth="1.275"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M 3.54 14.875 H 13.46"
+                stroke="currentColor"
+                strokeWidth="1.275"
+                strokeLinecap="round"
+              />
+            </svg>
+            <span>Экспорт всех сессий</span>
+          </button>
+        </div>
       </div>
 
       {/* Top Grid: Weekly Bar Chart + Real Summary Stats */}

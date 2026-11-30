@@ -52,6 +52,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({ children }) => {
     telemetry,
   } = useFocusStore();
 
+  const isDesktop = tauriBridge.isTauri();
   const isSimulator = settings.deviceSource === 'simulator';
   const isBleConnected = !isSimulator && deviceStatus.connected;
   const isStreamActive = isSimulator || isBleConnected;
@@ -74,7 +75,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({ children }) => {
   ] as const;
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#0B0F1A] text-[#EEF1F8] font-sans select-none overflow-hidden border border-white/10 rounded-xl shadow-2xl">
+    <div className="flex flex-col h-screen w-screen bg-[#0B0F1A] text-[#EEF1F8] font-sans select-none overflow-hidden border border-white/[0.08]">
       {/* 40px Window Titlebar */}
       <header
         className="h-10 shrink-0 bg-[#0E1322] border-b border-white/[0.06] flex items-center justify-between px-4"
@@ -99,41 +100,47 @@ export const AppLayout: React.FC<AppLayoutProps> = ({ children }) => {
           </div>
         </div>
 
-        {/* Window controls */}
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => toggleAlwaysOnTop()}
-            className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-              isAlwaysOnTop
-                ? 'text-[#FF7A2F] bg-[#FF7A2F]/15'
-                : 'text-[#A3ACC2] hover:text-[#EEF1F8] hover:bg-white/5'
-            }`}
-            title={isAlwaysOnTop ? 'Поверх всех окон (активно)' : 'Закрепить поверх всех окон'}
-          >
-            <Pin className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => tauriBridge.minimizeWindow()}
-            className="p-1.5 rounded-md text-[#A3ACC2] hover:text-[#EEF1F8] hover:bg-white/5 cursor-pointer"
-            title="Свернуть"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => tauriBridge.toggleMaximizeWindow()}
-            className="p-1.5 rounded-md text-[#A3ACC2] hover:text-[#EEF1F8] hover:bg-white/5 cursor-pointer"
-            title="Развернуть"
-          >
-            <Square className="w-3 h-3" />
-          </button>
-          <button
-            onClick={() => tauriBridge.closeWindow()}
-            className="p-1.5 rounded-md text-[#A3ACC2] hover:text-[#F87171] hover:bg-[#F87171]/10 cursor-pointer"
-            title="Закрыть"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        {/* Window controls (Tauri desktop only) */}
+        {isDesktop && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void toggleAlwaysOnTop()}
+              className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                isAlwaysOnTop
+                  ? 'text-[#FF7A2F] bg-[#FF7A2F]/15'
+                  : 'text-[#A3ACC2] hover:text-[#EEF1F8] hover:bg-white/5'
+              }`}
+              title={isAlwaysOnTop ? 'Поверх всех окон (активно)' : 'Закрепить поверх всех окон'}
+            >
+              <Pin className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void tauriBridge.minimizeWindow()}
+              className="p-1.5 rounded-md text-[#A3ACC2] hover:text-[#EEF1F8] hover:bg-white/5 cursor-pointer"
+              title="Свернуть"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void tauriBridge.toggleMaximizeWindow()}
+              className="p-1.5 rounded-md text-[#A3ACC2] hover:text-[#EEF1F8] hover:bg-white/5 cursor-pointer"
+              title="Развернуть"
+            >
+              <Square className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void tauriBridge.closeWindow()}
+              className="p-1.5 rounded-md text-[#A3ACC2] hover:text-[#F87171] hover:bg-[#F87171]/10 cursor-pointer"
+              title="Закрыть"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Main App Body: Sidebar + Content */}

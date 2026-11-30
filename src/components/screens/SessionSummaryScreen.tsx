@@ -158,10 +158,10 @@ export const SessionSummaryScreen: React.FC = () => {
   );
 
   return (
-    <div className="w-full h-full pt-7 px-8 pb-4 flex flex-col justify-between select-none animate-in fade-in duration-200">
+    <div className="w-full min-h-full pt-7 px-8 pb-6 flex flex-col justify-between gap-5 select-none animate-in fade-in duration-200">
       <div className="space-y-4">
-        {/* 1. Header (w-full responsive, h: 83) */}
-        <div className="w-full flex items-start justify-between">
+        {/* 1. Header (w-full responsive) */}
+        <div className="w-full flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="flex flex-col">
             <span className="text-[12px] font-semibold text-[#FF7A2F] tracking-[0.96px] leading-[15px]">
               {timeRangeStr}
@@ -198,8 +198,8 @@ export const SessionSummaryScreen: React.FC = () => {
           </button>
         </div>
 
-        {/* 2. Top 4 Metric Cards (w-full responsive, h: 101px) */}
-        <div className="w-full grid grid-cols-4 gap-4 mt-5">
+        {/* 2. Top 4 Metric Cards (w-full responsive, 2 cols narrow -> 4 cols wide) */}
+        <div className="w-full grid grid-cols-2 lg:grid-cols-4 gap-4 mt-5">
           {/* Card 1: Длительность */}
           <div className="h-[101px] rounded-[18px] bg-[#131A2A] border border-white/[0.06] px-[18px] py-[16px] flex items-center gap-[14px] min-w-0">
             <svg className="w-5 h-5 text-[#A3ACC2] shrink-0" viewBox="0 0 20 20" fill="none">
@@ -255,10 +255,10 @@ export const SessionSummaryScreen: React.FC = () => {
           </div>
         </div>
 
-        {/* 3. Big Focus Timeline Chart Card (w-full responsive, h: 276px) */}
-        <div className="w-full h-[276px] rounded-[20px] bg-[#131A2A] border border-white/[0.06] p-[24px_25px] flex flex-col justify-between mt-4">
+        {/* 3. Big Focus Timeline Chart Card (w-full responsive, min-h: 276px) */}
+        <div className="w-full min-h-[276px] rounded-[20px] bg-[#131A2A] border border-white/[0.06] p-[24px_25px] flex flex-col justify-between gap-3 mt-4">
           {/* Chart Header */}
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-[15px] font-semibold text-[#EEF1F8]">Фокус в течение сессии</h3>
             <div className="flex items-center gap-5 text-[12px] text-[#A3ACC2]">
               <span className="flex items-center gap-1.5">
@@ -368,8 +368,8 @@ export const SessionSummaryScreen: React.FC = () => {
           </div>
         </div>
 
-        {/* 4. Наблюдение: 46px height banner */}
-        <div className="w-full h-[46px] rounded-xl bg-[#38BDF8]/[0.08] border border-[#38BDF8]/20 px-4 flex items-center gap-3 text-[14px] mt-3.5 min-w-0">
+        {/* 4. Наблюдение: adaptive height banner */}
+        <div className="w-full min-h-[46px] rounded-xl bg-[#38BDF8]/[0.08] border border-[#38BDF8]/20 px-4 py-2.5 flex items-center gap-3 text-[14px] mt-3.5 min-w-0">
           <svg className="w-5 h-5 text-[#38BDF8] shrink-0" viewBox="0 0 20 20" fill="none">
             <path
               d="M 10 3.33 L 11.58 8.17 L 16.67 10 L 11.58 11.83 L 10 16.67 L 8.42 11.83 L 3.33 10 L 8.42 8.17 Z"
@@ -379,7 +379,7 @@ export const SessionSummaryScreen: React.FC = () => {
               strokeLinecap="round"
             />
           </svg>
-          <div className="text-[14px] text-[#C9D1E3] truncate" title={sessionInsight}>
+          <div className="text-[14px] text-[#C9D1E3] leading-snug" title={sessionInsight}>
             <span className="font-semibold text-[#C9D1E3]">Наблюдение: </span>
             <span className="font-normal text-[#C9D1E3]">{sessionInsight}</span>
           </div>
@@ -387,7 +387,7 @@ export const SessionSummaryScreen: React.FC = () => {
       </div>
 
       {/* 5. Bottom Action Buttons: w-full, responsive */}
-      <div className="w-full border-t border-white/[0.06] pt-4 mt-auto flex items-center justify-between">
+      <div className="w-full border-t border-white/[0.06] pt-4 mt-auto flex flex-wrap items-center justify-between gap-3">
         {/* Открыть историю: #1F2840 background */}
         <button
           onClick={() => setActiveNav('history')}
