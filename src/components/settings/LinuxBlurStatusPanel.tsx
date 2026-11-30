@@ -15,6 +15,13 @@ export const LinuxBlurStatusPanel: React.FC<{ onStatus?: (status: LinuxBlurStatu
     if (!tauriBridge.isTauri()) return;
     let stopped = false;
     let inFlight = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopPolling = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
     const refresh = async (): Promise<void> => {
       if (stopped || inFlight) return;
       inFlight = true;
@@ -23,6 +30,10 @@ export const LinuxBlurStatusPanel: React.FC<{ onStatus?: (status: LinuxBlurStatu
         if (!stopped) {
           setStatus(next);
           onStatus?.(next);
+          if (!next.linux) {
+            stopped = true;
+            stopPolling();
+          }
         }
       } catch (error: unknown) {
         if (!stopped) setError(error instanceof Error ? error.message : String(error));
@@ -30,17 +41,16 @@ export const LinuxBlurStatusPanel: React.FC<{ onStatus?: (status: LinuxBlurStatu
         inFlight = false;
       }
     };
+    timer = setInterval(() => { void refresh(); }, 500);
     void refresh();
-    const timer = setInterval(() => { void refresh(); }, 500);
-    return () => { stopped = true; clearInterval(timer); };
+    return () => {
+      stopped = true;
+      stopPolling();
+    };
   }, [onStatus]);
 
   if (!isTauri) {
-    return (
-      <p className="text-xs text-amber-200">
-        В браузере нельзя размыть рабочий стол. Запустите десктопное приложение: npm run desktop:dev.
-      </p>
-    );
+    return null;
   }
 
   if (!status?.linux) {

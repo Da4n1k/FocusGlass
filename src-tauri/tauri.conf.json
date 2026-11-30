@@ -4,9 +4,9 @@
   "version": "1.0.0",
   "identifier": "com.neurotech.focusglass",
   "build": {
-    "beforeDevCommand": "node scripts/prepare-native.mjs && npm run dev",
+    "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "node scripts/prepare-native.mjs && npm run build",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {

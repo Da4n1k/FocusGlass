@@ -38,9 +38,11 @@ pub enum AppError {
     #[error("BCI error: {0}")]
     Bci(String),
 
+    #[cfg(target_os = "linux")]
     #[error("Wayland blur error: {0}")]
     WaylandBlur(String),
 
+    #[cfg(target_os = "linux")]
     #[error("background processing configuration failed: {0}")]
     BackgroundProcessing(String),
 }
@@ -60,7 +62,9 @@ impl AppError {
             AppError::ClickThroughUnavailable => "click_through_unavailable",
             AppError::UnknownDeviceSource(_) => "unknown_device_source",
             AppError::Bci(_) => "bci",
+            #[cfg(target_os = "linux")]
             AppError::WaylandBlur(_) => "wayland_blur",
+            #[cfg(target_os = "linux")]
             AppError::BackgroundProcessing(_) => "background_processing",
         }
     }
