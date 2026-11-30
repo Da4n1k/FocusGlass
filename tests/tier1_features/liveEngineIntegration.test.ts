@@ -201,17 +201,109 @@ test('Store Integration: useFocusStore propagates settings to live engine and re
   simulationEngine.stepSamples(12);
   assert.strictEqual(store.getState().feedbackState.overlayOpacity, 0, 'Store threshold update reached engine');
 
-  // Switch to bluetooth without hardware -> deviceStatus must report connected = false
+  // Switch to bluetooth without hardware -> deviceStatus must report connected = false and start cleanly from 0
   store.getState().updateSettings({ deviceSource: 'bluetooth' });
   await new Promise((r) => setTimeout(r, 15));
   assert.strictEqual(store.getState().deviceStatus.deviceSource, 'bluetooth');
   assert.strictEqual(store.getState().deviceStatus.connected, false, 'Unlinked BLE must not fake connected=true');
   assert.strictEqual(store.getState().feedbackState.overlayOpacity, 0, 'Overlay cleared when BLE disconnected');
+  assert.strictEqual(store.getState().focusTimeline.length, 0, 'Switching to real headband clears demo curve');
+  assert.strictEqual(store.getState().feedbackState.smoothedMetric, 0, 'Metric starts at 0 in real headband mode');
+  assert.strictEqual(store.getState().sessionStats.durationSeconds, 0, 'Duration starts at 0 in real headband mode');
 
-  // Return to simulator and verify session reset
+  store.getState().startNewSession();
+  assert.strictEqual(store.getState().focusTimeline.length, 0, 'New session in bluetooth mode starts with empty timeline');
+
+  // Return to simulator and verify demo curve + session reset
   store.getState().updateSettings({ deviceSource: 'simulator' });
+  assert.ok(store.getState().focusTimeline.length > 0, 'Simulator mode retains initial demo preview curve');
   simulationEngine.stepSamples(250);
   assert.ok(store.getState().sessionStats.durationSeconds >= 0.9);
   store.getState().resetSession(false);
   assert.strictEqual(store.getState().sessionStats.durationSeconds, 0);
+});
+
+test('Store Integration: feedbackStyle, overlayMode, artifactFilterEnabled, timed pause, and finishSession guard behave cleanly', () => {
+  simulationEngine.stop();
+  const store = useFocusStore;
+
+  store.getState().setFeedbackStyle('blur');
+  assert.strictEqual(store.getState().feedbackStyle, 'blur');
+  assert.strictEqual(store.getState().settings.feedbackStyle, 'blur');
+  assert.strictEqual(store.getState().settings.overlayMode, 'vignette_blur');
+  assert.strictEqual(store.getState().settings.dimmingScope, 'fullscreen');
+
+  store.getState().setFeedbackStyle('distracting_only');
+  assert.strictEqual(store.getState().feedbackStyle, 'distracting_only');
+  assert.strictEqual(store.getState().settings.overlayMode, 'distractors');
+  assert.strictEqual(store.getState().settings.dimmingScope, 'distractors');
+
+  store.getState().updateSettings({ overlayMode: 'threshold_blur' });
+  assert.strictEqual(store.getState().settings.overlayMode, 'threshold_blur');
+  assert.strictEqual(store.getState().settings.dimmingScope, 'fullscreen');
+  assert.strictEqual(store.getState().settings.feedbackStyle, 'blur');
+  assert.strictEqual(store.getState().feedbackStyle, 'blur');
+
+  store.getState().updateSettings({ overlayMode: 'distractors' });
+  assert.strictEqual(store.getState().settings.overlayMode, 'distractors');
+  assert.strictEqual(store.getState().settings.dimmingScope, 'distractors');
+  assert.strictEqual(store.getState().settings.feedbackStyle, 'distracting_only');
+
+  store.getState().updateSettings({ overlayMode: 'fullscreen_dim' });
+  assert.strictEqual(store.getState().settings.overlayMode, 'fullscreen_dim');
+  assert.strictEqual(store.getState().settings.dimmingScope, 'fullscreen');
+  assert.strictEqual(store.getState().settings.feedbackStyle, 'dimming');
+
+  store.getState().updateSettings({ artifactFilterEnabled: false });
+  assert.strictEqual(store.getState().settings.artifactFilterEnabled, false);
+
+  const engine = new BiofeedbackEngine({
+    threshold: 60,
+    sensitivitySeconds: 0.001,
+    artifactFilterEnabled: false,
+  });
+  const unfilteredArtifact = engine.processTelemetry({
+    timestamp: 1000,
+    rawChannels: { t3: 150, t4: 150, o1: 20, o2: 20 },
+    concentration: 20,
+    relaxation: 50,
+    signalQuality: { t3: true, t4: true, o1: true, o2: true },
+    isArtifact: true,
+  });
+  assert.strictEqual(unfilteredArtifact.isArtifactFrozen, false);
+  assert.ok(unfilteredArtifact.overlayOpacity > 0);
+
+  // Trigger active dimming then verify pauseForMinutes clears overlayVisuals immediately
+  store.getState().startNewSession();
+  store.getState().setPreset('distracted');
+  store.getState().updateSettings({
+    deviceSource: 'simulator',
+    mode: 'concentration',
+    threshold: 65,
+    sensitivitySeconds: 0.02,
+    overlayMode: 'fullscreen_dim',
+  });
+  simulationEngine.stepSamples(20);
+  assert.ok(store.getState().overlayVisuals.opacity > 0, 'Precondition: overlay should be dimmed');
+
+  store.getState().pauseForMinutes(5);
+  assert.strictEqual(store.getState().isPaused, true);
+  assert.strictEqual(store.getState().overlayVisuals.opacity, 0, 'pauseForMinutes must immediately clear overlay visuals');
+  assert.strictEqual(store.getState().overlayVisuals.blurPx, 0);
+
+  store.getState().togglePause();
+  assert.strictEqual(store.getState().isPaused, false);
+
+  // Sub-MIN_SESSION_SECONDS finishSession must not persist 0-second entries into sessionHistory
+  store.getState().startNewSession();
+  const historyBefore = store.getState().sessionHistory.length;
+  store.getState().finishSession();
+  assert.strictEqual(
+    store.getState().sessionHistory.length,
+    historyBefore,
+    'Short session (< MIN_SESSION_SECONDS) must not be added to sessionHistory'
+  );
+  store.getState().startNewSession();
+
+  store.getState().updateSettings({ artifactFilterEnabled: true, feedbackStyle: 'dimming' });
 });

@@ -113,7 +113,7 @@ export class BiofeedbackEngine {
   public updateSettings(newSettings: Partial<FocusGlassSettings>): void {
     const prevMode = this.settings.mode;
     const prevSource = this.settings.deviceSource;
-    this.settings = sanitizeSettings({ ...this.settings, ...newSettings }, this.settings);
+    this.settings = sanitizeSettings(newSettings, this.settings);
 
     if (
       (newSettings.mode !== undefined && newSettings.mode !== prevMode) ||
@@ -181,12 +181,14 @@ export class BiofeedbackEngine {
 
     if (telemetry.isArtifact) {
       this.sessionStats.artifactCount++;
-      this.lastState = {
-        ...this.lastState,
-        isArtifactFrozen: true,
-        isContactOk,
-      };
-      return this.lastState;
+      if (this.settings.artifactFilterEnabled !== false) {
+        this.lastState = {
+          ...this.lastState,
+          isArtifactFrozen: true,
+          isContactOk,
+        };
+        return this.lastState;
+      }
     }
 
     const sourceMetric =

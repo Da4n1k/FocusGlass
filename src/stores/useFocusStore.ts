@@ -8,6 +8,8 @@ import type {
   DeviceStatus,
   PresetState,
   CalibrationResult,
+  FeedbackStyle,
+  FocusTimelinePoint,
   ForegroundWindowInfo,
   HudAction,
   OverlayFrame,
@@ -132,7 +134,48 @@ export interface UiNotice {
   text: string;
 }
 
+export type { FocusTimelinePoint };
+
+function generateInitialTimeline(threshold: number): FocusTimelinePoint[] {
+  const points: FocusTimelinePoint[] = [];
+  const now = Date.now();
+  // 24 points spanning the last 10 minutes (each ~25 seconds)
+  const baseCurve = [
+    68, 72, 75, 76, 78, 80, 77, 72, 64, 48, 42, 58, 68, 75, 79, 82, 80, 78, 62, 50, 46, 60, 72, 78
+  ];
+  for (let i = 0; i < baseCurve.length; i++) {
+    const val = baseCurve[i];
+    const ts = now - (baseCurve.length - 1 - i) * 25000;
+    const d = new Date(ts);
+    points.push({
+      time: d.toLocaleTimeString('ru-RU', { minute: '2-digit', second: '2-digit' }),
+      timestamp: ts,
+      focus: val,
+      isDip: val < threshold,
+    });
+  }
+  return points;
+}
+
 interface FocusStoreState {
+  // Navigation & Redesign Screens
+  activeNav: 'session' | 'history' | 'device' | 'settings' | 'onboarding' | 'summary';
+  setActiveNav: (nav: 'session' | 'history' | 'device' | 'settings' | 'onboarding' | 'summary') => void;
+  onboardingStep: 'welcome' | 'connect' | 'sensors' | 'calibrating' | 'done';
+  setOnboardingStep: (step: 'welcome' | 'connect' | 'sensors' | 'calibrating' | 'done') => void;
+  focusTimeline: FocusTimelinePoint[];
+  lastCompletedSession: SessionRecord | null;
+  isSessionEnded: boolean;
+  finishSession: () => void;
+  openSessionSummary: (record: SessionRecord) => void;
+  startNewSession: () => void;
+  isGentleAlertDismissed: boolean;
+  dismissGentleAlert: () => void;
+  settingsSubTab: 'feedback' | 'sensitivity' | 'sound' | 'hotkeys';
+  setSettingsSubTab: (tab: 'feedback' | 'sensitivity' | 'sound' | 'hotkeys') => void;
+  feedbackStyle: FeedbackStyle;
+  setFeedbackStyle: (style: FeedbackStyle) => void;
+
   // Settings
   settings: FocusGlassSettings;
   updateSettings: (newSettings: Partial<FocusGlassSettings>) => void;
@@ -201,11 +244,12 @@ interface FocusStoreState {
   setPreset: (preset: PresetState) => void;
   injectArtifact: () => void;
   togglePause: () => void;
+  pauseForMinutes: (minutes: number) => void;
   setElectrodeContact: (channel: 't3' | 't4' | 'o1' | 'o2', ok: boolean) => void;
   resetSession: (saveCurrent?: boolean) => void;
   persistActiveSession: () => Promise<void>;
   clearSessionHistory: () => Promise<void>;
-  exportSessionsCsv: () => void;
+  exportSessionsCsv: (singleRecord?: SessionRecord) => void;
 
   // Calibration
   isCalibrating: boolean;
@@ -242,8 +286,12 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
   let simulatorWasPausedBeforePlayback: boolean | null = null;
   let calibrationFrames: EEGTelemetry[] = [];
   let calibrationTimer: ReturnType<typeof setInterval> | null = null;
+  let pauseResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastTimelineSample = Date.now();
   let noticeCounter = 0;
   let lastOverlayPublishAt = 0;
+  let lastPublishedHadVisuals = false;
+  let lastPublishedContactOk = true;
   let overlayErrorReported = false;
   let lastAutosavedDuration = -1;
   const overlayStabilizer = new OverlayVisualStabilizer();
@@ -251,18 +299,35 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
   let simDumpQueue: DumpSampleInput[] = [];
   let simDumpPackSeq = 0;
 
+  const isUiOverlaySuppressed = (
+    state: Pick<FocusStoreState, 'isPaused' | 'isSessionEnded' | 'activeNav'>
+  ): boolean =>
+    state.isPaused ||
+    state.isSessionEnded ||
+    state.activeNav === 'summary' ||
+    state.activeNav === 'onboarding';
+
+  const clearPauseResumeTimer = () => {
+    if (pauseResumeTimer) {
+      clearTimeout(pauseResumeTimer);
+      pauseResumeTimer = null;
+    }
+  };
+
   const monotonicNowMs = (): number =>
     typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   const updateStabilizedOverlayVisuals = (
     feedbackState: BiofeedbackFeedbackState,
     settings: FocusGlassSettings,
-    deviceStatus: DeviceStatus
+    deviceStatus: DeviceStatus,
+    suppressForUi: boolean = false
   ): StabilizedOverlayVisuals => {
     const isSimulator = settings.deviceSource === 'simulator';
     const streamActive = isSimulator || deviceStatus.connected;
     const isFitCheckActive = !isSimulator && deviceStatus.streamMode === 'resist';
-    const hardClear = !streamActive || isFitCheckActive || !feedbackState.isContactOk;
+    const hardClear =
+      !streamActive || isFitCheckActive || !feedbackState.isContactOk || suppressForUi;
     const canDim = !hardClear && feedbackState.isContactOk && feedbackState.isDimmingActive;
     latestOverlayVisuals = overlayStabilizer.update(
       {
@@ -335,7 +400,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
 
   /** Текущая сессия как запись истории; `null`, если она ещё слишком коротка. */
   const buildActiveRecord = (): SessionRecord | null => {
-    const { sessionStats, settings, sessionStartedAt, sessionId } = get();
+    const { sessionStats, settings, sessionStartedAt, sessionId, focusTimeline } = get();
     if (sessionStats.durationSeconds < MIN_SESSION_SECONDS) return null;
     return {
       ...sessionStats,
@@ -345,6 +410,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       mode: settings.mode,
       deviceSource: settings.deviceSource,
       threshold: settings.threshold,
+      ...(focusTimeline.length > 0 ? { timeline: [...focusTimeline] } : {}),
     };
   };
 
@@ -393,8 +459,12 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
 
   const publishOverlay = (): void => {
     if (!isTauri || !get().unifiedHud) return;
+    const frame = buildOverlayFrame();
     lastOverlayPublishAt = performance.now();
-    tauriBridge.updateOverlay(buildOverlayFrame()).then(
+    lastPublishedHadVisuals =
+      frame.opacity > 0 || frame.blurPx > 0 || frame.showPauseCard || frame.showCueCard;
+    lastPublishedContactOk = frame.contactOk;
+    tauriBridge.updateOverlay(frame).then(
       () => {
         overlayErrorReported = false;
       },
@@ -449,7 +519,10 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       calibrationFrames.push(telemetry);
     }
 
+    const isSummaryOrEnded = state.isSessionEnded || state.activeNav === 'summary';
     const shouldPlayAudio =
+      !state.isPaused &&
+      !isSummaryOrEnded &&
       state.settings.audioFeedbackEnabled &&
       feedbackState.isDimmingActive &&
       feedbackState.isContactOk &&
@@ -460,26 +533,65 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
 
     audioFeedback.sync(shouldPlayAudio, feedbackState.audioVolume);
 
+    const now = Date.now();
+    let updatedTimeline = state.focusTimeline;
+    const hasContactSignal =
+      telemetry.signalQuality.t3 ||
+      telemetry.signalQuality.t4 ||
+      telemetry.signalQuality.o1 ||
+      telemetry.signalQuality.o2;
+    const canRecordTimeline =
+      !state.isPaused &&
+      !isSummaryOrEnded &&
+      (state.settings.deviceSource === 'simulator' || hasContactSignal);
+
+    if (canRecordTimeline && now - lastTimelineSample >= 1000) {
+      lastTimelineSample = now;
+      const currentMetric = Math.round(feedbackState.smoothedMetric);
+      const effectiveThreshold = feedbackState.effectiveThreshold ?? state.settings.threshold;
+      const isDip = state.settings.invertReaction
+        ? currentMetric > effectiveThreshold
+        : currentMetric < effectiveThreshold;
+      const newPoint: FocusTimelinePoint = {
+        time: new Date().toLocaleTimeString('ru-RU', { minute: '2-digit', second: '2-digit' }),
+        timestamp: now,
+        focus: currentMetric,
+        isDip,
+      };
+      updatedTimeline = [...state.focusTimeline.slice(-599), newPoint];
+    }
+
     const visualsForStore = updateStabilizedOverlayVisuals(
       feedbackState,
       state.settings,
-      state.deviceStatus
+      state.deviceStatus,
+      isUiOverlaySuppressed(state)
     );
 
     set({
       telemetry,
       feedbackState,
-      sessionStats,
+      sessionStats: state.isSessionEnded ? state.sessionStats : sessionStats,
+      focusTimeline: updatedTimeline,
       activePreset: simulationEngine.getPreset(),
       isPaused: simulationEngine.getIsPaused(),
       thresholdBlurActive: visualsForStore.thresholdBlurActive,
       overlayVisuals: visualsForStore,
     });
 
+    const visualsCleared =
+      lastPublishedHadVisuals &&
+      visualsForStore.opacity === 0 &&
+      visualsForStore.blurPx === 0 &&
+      !visualsForStore.showPauseCard &&
+      !visualsForStore.showCueCard;
+    const contactDropped = lastPublishedContactOk && !feedbackState.isContactOk;
+    const urgentClear = visualsCleared || contactDropped;
+
     if (
       isTauri &&
       state.unifiedHud &&
-      performance.now() - lastOverlayPublishAt >= OVERLAY_PUBLISH_INTERVAL_MS
+      (urgentClear || performance.now() - lastOverlayPublishAt >= OVERLAY_PUBLISH_INTERVAL_MS)
     ) {
       publishOverlay();
     }
@@ -543,7 +655,13 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     if (!status.connected || status.streamMode !== 'signal') {
       audioFeedback.sync(false, 0);
     }
-    const visuals = updateStabilizedOverlayVisuals(get().feedbackState, get().settings, status);
+    const currentState = get();
+    const visuals = updateStabilizedOverlayVisuals(
+      currentState.feedbackState,
+      currentState.settings,
+      status,
+      isUiOverlaySuppressed(currentState)
+    );
     set({
       thresholdBlurActive: visuals.thresholdBlurActive,
       overlayVisuals: visuals,
@@ -636,13 +754,140 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
   }
 
   return {
+    activeNav: 'session',
+    setActiveNav: (nav) => {
+      const state = get();
+      if (nav === 'session' && (state.activeNav === 'summary' || state.isSessionEnded)) {
+        state.startNewSession();
+        return;
+      }
+      const nextSuppressed = isUiOverlaySuppressed({
+        isPaused: state.isPaused,
+        isSessionEnded: state.isSessionEnded,
+        activeNav: nav,
+      });
+      const visuals = updateStabilizedOverlayVisuals(
+        state.feedbackState,
+        state.settings,
+        state.deviceStatus,
+        nextSuppressed
+      );
+      set({
+        activeNav: nav,
+        thresholdBlurActive: visuals.thresholdBlurActive,
+        overlayVisuals: visuals,
+      });
+      publishOverlay();
+    },
+    onboardingStep: 'welcome',
+    setOnboardingStep: (step) => set({ onboardingStep: step }),
+    focusTimeline:
+      initialSettings.deviceSource === 'bluetooth'
+        ? []
+        : generateInitialTimeline(initialSettings.threshold),
+    lastCompletedSession: null,
+    isSessionEnded: false,
+    isGentleAlertDismissed: false,
+    dismissGentleAlert: () => set({ isGentleAlertDismissed: true }),
+    settingsSubTab: 'feedback',
+    setSettingsSubTab: (tab) => set({ settingsSubTab: tab }),
+    feedbackStyle: initialSettings.feedbackStyle ?? 'dimming',
+    setFeedbackStyle: (style) => {
+      get().updateSettings({ feedbackStyle: style });
+    },
+
+    finishSession: () => {
+      clearPauseResumeTimer();
+      const { sessionStats, settings, sessionStartedAt, sessionHistory, focusTimeline, sessionId } = get();
+      const record: SessionRecord = {
+        ...sessionStats,
+        id: sessionId,
+        startedAt: sessionStartedAt,
+        endedAt: new Date().toISOString(),
+        mode: settings.mode,
+        deviceSource: settings.deviceSource,
+        threshold: settings.threshold,
+        timeline: [...focusTimeline],
+      };
+      const shouldPersist = sessionStats.durationSeconds >= MIN_SESSION_SECONDS;
+      let updatedHistory = sessionHistory;
+      if (shouldPersist) {
+        updatedHistory = mergeSession(sessionHistory, record);
+        sessions.upsert(record).catch((err: unknown) => {
+          showNotice('error', `Session was not saved: ${errorText(err)}`);
+        });
+      }
+      audioFeedback.sync(false, 0);
+      get().resetSession(false);
+      set({
+        lastCompletedSession: record,
+        sessionHistory: updatedHistory,
+        activeNav: 'summary',
+        isSessionEnded: true,
+      });
+      publishOverlay();
+    },
+
+    openSessionSummary: (record) => {
+      const state = get();
+      const visuals = updateStabilizedOverlayVisuals(
+        state.feedbackState,
+        state.settings,
+        state.deviceStatus,
+        true
+      );
+      set({
+        lastCompletedSession: record,
+        activeNav: 'summary',
+        thresholdBlurActive: visuals.thresholdBlurActive,
+        overlayVisuals: visuals,
+      });
+      publishOverlay();
+    },
+
+    startNewSession: () => {
+      clearPauseResumeTimer();
+      if (simulationEngine.getIsPaused()) {
+        simulationEngine.togglePause();
+      }
+      const isBluetooth = get().settings.deviceSource === 'bluetooth';
+      get().resetSession(false);
+      set({
+        activeNav: 'session',
+        focusTimeline: [],
+        lastCompletedSession: null,
+        isGentleAlertDismissed: false,
+        isSessionEnded: false,
+        isPaused: false,
+        ...(isBluetooth
+          ? {
+              telemetry: null,
+              feedbackState: {
+                currentMetric: 0,
+                smoothedMetric: 0,
+                deficit: 0,
+                overlayOpacity: 0,
+                blurRadius: 0,
+                audioVolume: 0,
+                isDimmingActive: false,
+                isContactOk: false,
+                isArtifactFrozen: false,
+              },
+            }
+          : {}),
+      });
+      publishOverlay();
+    },
+
     settings: initialSettings,
 
     updateSettings: (newSettings) => {
       const current = get().settings;
+      const isSwitchingSource =
+        Boolean(newSettings.deviceSource) && newSettings.deviceSource !== current.deviceSource;
+
       if (
-        newSettings.deviceSource &&
-        newSettings.deviceSource !== current.deviceSource &&
+        isSwitchingSource &&
         (get().recordingStatus === 'playing' || get().recordingStatus === 'paused')
       ) {
         get().stopRecording();
@@ -655,29 +900,71 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         audioFeedback.sync(false, 0);
       }
 
+      const currentState = get();
       const refreshedVisuals = updateStabilizedOverlayVisuals(
-        get().feedbackState,
+        currentState.feedbackState,
         updated,
-        get().deviceStatus
+        currentState.deviceStatus,
+        isUiOverlaySuppressed(currentState)
       );
-      set({
-        settings: updated,
-        thresholdBlurActive: refreshedVisuals.thresholdBlurActive,
-        overlayVisuals: refreshedVisuals,
-      });
 
-      if (newSettings.deviceSource && newSettings.deviceSource !== current.deviceSource) {
+      if (isSwitchingSource) {
         if (get().dumpStatus.recording) {
           void get().stopEegDump();
         }
         audioFeedback.sync(false, 0);
         fitStability.reset();
-        set({ fitHoldMs: 0, fitVerified: false, lastFitResistance: null });
-        void tauriBridge.setDeviceSource(newSettings.deviceSource).then((deviceStatus) => {
+        simulationEngine.resetSession();
+        lastAutosavedDuration = -1;
+        const isBluetooth = updated.deviceSource === 'bluetooth';
+        const clearedBluetoothFeedback: BiofeedbackFeedbackState = {
+          currentMetric: 0,
+          smoothedMetric: 0,
+          deficit: 0,
+          overlayOpacity: 0,
+          blurRadius: 0,
+          audioVolume: 0,
+          isDimmingActive: false,
+          isContactOk: false,
+          isArtifactFrozen: false,
+        };
+        const switchVisuals = isBluetooth
+          ? updateStabilizedOverlayVisuals(
+              clearedBluetoothFeedback,
+              updated,
+              currentState.deviceStatus,
+              true
+            )
+          : refreshedVisuals;
+        set({
+          settings: updated,
+          feedbackStyle: updated.feedbackStyle ?? 'dimming',
+          fitHoldMs: 0,
+          fitVerified: false,
+          lastFitResistance: null,
+          sessionId: newSessionId(),
+          sessionStartedAt: new Date().toISOString(),
+          sessionStats: simulationEngine.getSessionStats(),
+          focusTimeline: isBluetooth ? [] : generateInitialTimeline(updated.threshold),
+          isSessionEnded: false,
+          isGentleAlertDismissed: false,
+          thresholdBlurActive: switchVisuals.thresholdBlurActive,
+          overlayVisuals: switchVisuals,
+          ...(isBluetooth
+            ? {
+                telemetry: null,
+                feedbackState: clearedBluetoothFeedback,
+              }
+            : {}),
+        });
+        publishOverlay();
+        void tauriBridge.setDeviceSource(updated.deviceSource).then((deviceStatus) => {
+          const latestState = get();
           const nextVisuals = updateStabilizedOverlayVisuals(
-            get().feedbackState,
-            get().settings,
-            deviceStatus
+            latestState.feedbackState,
+            latestState.settings,
+            deviceStatus,
+            isUiOverlaySuppressed(latestState)
           );
           set({
             deviceStatus,
@@ -686,7 +973,15 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
           });
           publishOverlay();
         });
+        return;
       }
+
+      set({
+        settings: updated,
+        feedbackStyle: updated.feedbackStyle ?? 'dimming',
+        thresholdBlurActive: refreshedVisuals.thresholdBlurActive,
+        overlayVisuals: refreshedVisuals,
+      });
 
       if (
         isTauri &&
@@ -1010,12 +1305,75 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     },
 
     togglePause: () => {
+      clearPauseResumeTimer();
       const paused = simulationEngine.togglePause();
       if (paused) {
         audioFeedback.sync(false, 0);
       }
-      set({ isPaused: paused });
+      const state = get();
+      const visuals = updateStabilizedOverlayVisuals(
+        state.feedbackState,
+        state.settings,
+        state.deviceStatus,
+        isUiOverlaySuppressed({
+          isPaused: paused,
+          isSessionEnded: state.isSessionEnded,
+          activeNav: state.activeNav,
+        })
+      );
+      set({
+        isPaused: paused,
+        thresholdBlurActive: visuals.thresholdBlurActive,
+        overlayVisuals: visuals,
+      });
       publishOverlay();
+    },
+
+    pauseForMinutes: (minutes) => {
+      clearPauseResumeTimer();
+      if (!simulationEngine.getIsPaused()) {
+        simulationEngine.togglePause();
+      }
+      audioFeedback.sync(false, 0);
+      const state = get();
+      const visuals = updateStabilizedOverlayVisuals(
+        state.feedbackState,
+        state.settings,
+        state.deviceStatus,
+        true
+      );
+      set({
+        isPaused: true,
+        thresholdBlurActive: visuals.thresholdBlurActive,
+        overlayVisuals: visuals,
+      });
+      publishOverlay();
+
+      const ms = Math.max(1000, Math.round(minutes * 60 * 1000));
+      pauseResumeTimer = setTimeout(() => {
+        pauseResumeTimer = null;
+        if (simulationEngine.getIsPaused()) {
+          const paused = simulationEngine.togglePause();
+          const resumedState = get();
+          const resumedVisuals = updateStabilizedOverlayVisuals(
+            resumedState.feedbackState,
+            resumedState.settings,
+            resumedState.deviceStatus,
+            isUiOverlaySuppressed({
+              isPaused: paused,
+              isSessionEnded: resumedState.isSessionEnded,
+              activeNav: resumedState.activeNav,
+            })
+          );
+          set({
+            isPaused: paused,
+            isGentleAlertDismissed: false,
+            thresholdBlurActive: resumedVisuals.thresholdBlurActive,
+            overlayVisuals: resumedVisuals,
+          });
+          publishOverlay();
+        }
+      }, ms);
     },
 
     setElectrodeContact: (channel, ok) => {
@@ -1023,6 +1381,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     },
 
     resetSession: (saveCurrent = true) => {
+      clearPauseResumeTimer();
       const record = saveCurrent ? buildActiveRecord() : null;
       let updatedHistory = get().sessionHistory;
 
@@ -1043,6 +1402,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         sessionId: newSessionId(),
         sessionStartedAt: new Date().toISOString(),
         sessionStats: simulationEngine.getSessionStats(),
+        ...(get().settings.deviceSource === 'bluetooth' ? { focusTimeline: [] } : {}),
         thresholdBlurActive: false,
         overlayVisuals: latestOverlayVisuals,
       });
@@ -1062,14 +1422,21 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       }
     },
 
-    exportSessionsCsv: () => {
+    exportSessionsCsv: (singleRecord) => {
       if (typeof document === 'undefined') return;
       const { sessionHistory } = get();
 
       const active = buildActiveRecord();
-      const rows: SessionRecord[] = active
+      const rows: SessionRecord[] = singleRecord
+        ? [singleRecord]
+        : active
         ? [active, ...sessionHistory.filter((r) => r.id !== active.id)]
         : [...sessionHistory];
+
+      const escapeCsv = (val: string | number) => {
+        const s = String(val);
+        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
 
       const header = [
         'id',
@@ -1104,14 +1471,16 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
           r.minFocusScore,
           r.maxFocusScore,
           r.artifactCount,
-        ].join(',')
+        ]
+          .map(escapeCsv)
+          .join(',')
       );
 
       const csv = [header, ...lines].join('\n');
       const dateStr = new Date().toISOString().slice(0, 10);
       downloadBlob(
         new Blob([csv], { type: 'text/csv;charset=utf-8;' }),
-        `focusglass-sessions-${dateStr}.csv`
+        singleRecord ? `focusglass-session-${dateStr}.csv` : `focusglass-sessions-${dateStr}.csv`
       );
     },
 
@@ -1164,8 +1533,12 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
           if (elapsedMs >= totalMs) {
             if (calibrationTimer) clearInterval(calibrationTimer);
             calibrationTimer = null;
-            const activeMode = get().settings.mode;
-            const result = BiofeedbackEngine.calibrateBaseline(calibrationFrames, activeMode);
+            const stateAfter = get();
+            const result: CalibrationResult = {
+              ...BiofeedbackEngine.calibrateBaseline(calibrationFrames, stateAfter.settings.mode),
+              deviceSource: stateAfter.settings.deviceSource,
+              calibratedAt: new Date().toISOString(),
+            };
             calibrationFrames = [];
             set({
               isCalibrating: false,

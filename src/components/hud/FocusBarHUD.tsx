@@ -5,15 +5,17 @@ import { useFitHudWindow } from './useFitHudWindow';
 
 export { FocusBarHUDView, type FocusBarHUDViewProps } from './FocusBarHUDView';
 
-/** Подключённая обёртка HUD для Linux-режима (где HUD живёт в уменьшенном окне `main`). */
+/** Подключённая обёртка HUD для Linux-режима (уменьшенное окно `main`) и браузерного превью. */
 export const FocusBarHUD: React.FC = () => {
   const {
+    isTauri,
     feedbackState,
     telemetry,
     settings,
     deviceStatus,
     isClickThrough,
     toggleClickThrough,
+    setActiveNav,
     setIsSettingsOpen,
     setViewMode,
     isPaused,
@@ -33,7 +35,7 @@ export const FocusBarHUD: React.FC = () => {
   return (
     <FocusBarHUDView
       ref={rootRef}
-      dragRegion={true}
+      dragRegion={isTauri}
       mode={settings.mode}
       isSimulator={isSimulator}
       streamActive={streamActive}
@@ -47,7 +49,11 @@ export const FocusBarHUD: React.FC = () => {
       isClickThrough={isClickThrough}
       onTogglePause={togglePause}
       onOpenDashboard={() => setViewMode('dashboard')}
-      onOpenSettings={() => setIsSettingsOpen(true)}
+      onOpenSettings={() => {
+        setActiveNav('settings');
+        setViewMode('dashboard');
+        setIsSettingsOpen(true);
+      }}
       onToggleClickThrough={() => void toggleClickThrough()}
       onSetPreset={setPreset}
       onInjectArtifact={injectArtifact}
