@@ -214,13 +214,14 @@ test('Store Integration: useFocusStore propagates settings to live engine and re
   store.getState().startNewSession();
   assert.strictEqual(store.getState().focusTimeline.length, 0, 'New session in bluetooth mode starts with empty timeline');
 
-  // Return to simulator and verify demo curve + session reset
+  // Return to simulator and verify no fake pre-seeded timeline points + session reset
   store.getState().updateSettings({ deviceSource: 'simulator' });
-  assert.ok(store.getState().focusTimeline.length > 0, 'Simulator mode retains initial demo preview curve');
+  assert.strictEqual(store.getState().focusTimeline.length, 0, 'Simulator mode must not pre-seed fake timeline points');
   simulationEngine.stepSamples(250);
   assert.ok(store.getState().sessionStats.durationSeconds >= 0.9);
   store.getState().resetSession(false);
   assert.strictEqual(store.getState().sessionStats.durationSeconds, 0);
+  assert.strictEqual(store.getState().focusTimeline.length, 0, 'resetSession clears focusTimeline');
 });
 
 test('Store Integration: feedbackStyle, overlayMode, artifactFilterEnabled, timed pause, and finishSession guard behave cleanly', () => {

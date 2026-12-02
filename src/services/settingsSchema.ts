@@ -4,6 +4,10 @@ export const DEFAULT_SETTINGS: FocusGlassSettings = {
   mode: 'concentration',
   deviceSource: 'simulator',
   threshold: 60,
+  corridorEnabled: false,
+  upperThreshold: 100,
+  manualControlEnabled: false,
+  manualMetricValue: 70,
   sensitivitySeconds: 2.0,
   dimmingMaxOpacity: 0.7,
   blurRadius: 16,
@@ -31,6 +35,8 @@ export const DEFAULT_SETTINGS: FocusGlassSettings = {
 
 type NumericSettingKey =
   | 'threshold'
+  | 'upperThreshold'
+  | 'manualMetricValue'
   | 'sensitivitySeconds'
   | 'dimmingMaxOpacity'
   | 'blurRadius'
@@ -40,6 +46,8 @@ type NumericSettingKey =
 /** Inclusive [min, max] limits, the single source of truth for every numeric setting. */
 export const SETTING_RANGES: Readonly<Record<NumericSettingKey, readonly [number, number]>> = {
   threshold: [10, 95],
+  upperThreshold: [15, 100],
+  manualMetricValue: [0, 100],
   sensitivitySeconds: [0.001, 10.0],
   dimmingMaxOpacity: [0.05, 0.95],
   blurRadius: [0, 32],
@@ -133,9 +141,22 @@ export function sanitizeSettings(
   }
 
   const result: FocusGlassSettings = {
+    ...DEFAULT_SETTINGS,
     ...base,
     mode: pickEnum(src.mode, ['concentration', 'relaxation'] as const, base.mode),
-    deviceSource: pickEnum(src.deviceSource, ['simulator', 'bluetooth'] as const, base.deviceSource),
+    deviceSource: pickEnum(
+      src.deviceSource,
+      ['simulator', 'bluetooth', 'external'] as const,
+      base.deviceSource
+    ),
+    corridorEnabled:
+      typeof src.corridorEnabled === 'boolean'
+        ? src.corridorEnabled
+        : (base.corridorEnabled ?? DEFAULT_SETTINGS.corridorEnabled),
+    manualControlEnabled:
+      typeof src.manualControlEnabled === 'boolean'
+        ? src.manualControlEnabled
+        : (base.manualControlEnabled ?? DEFAULT_SETTINGS.manualControlEnabled),
     overlayMode,
     dimmingScope,
     distractorPatterns: Array.isArray(src.distractorPatterns)
@@ -155,7 +176,14 @@ export function sanitizeSettings(
   };
 
   for (const key of NUMERIC_KEYS) {
-    result[key] = pickNumber(src[key], key, base[key]);
+    const fallback = base[key] ?? DEFAULT_SETTINGS[key];
+    result[key] = pickNumber(src[key], key, fallback);
+  }
+
+  // Corridor invariant: upperThreshold is always >= threshold + 5 and <= 100.
+  const minUpper = Math.min(100, result.threshold + 5);
+  if (result.upperThreshold < minUpper) {
+    result.upperThreshold = minUpper;
   }
 
   return result;

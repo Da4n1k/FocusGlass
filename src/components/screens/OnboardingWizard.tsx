@@ -20,6 +20,8 @@ import {
   Loader2,
   TrendingDown,
   TrendingUp,
+  X,
+  Waves,
 } from 'lucide-react';
 import { useFocusStore } from '../../stores/useFocusStore';
 import { tauriBridge } from '../../services/tauriBridge';
@@ -126,6 +128,7 @@ export const OnboardingWizard: React.FC = () => {
   const {
     onboardingStep,
     setOnboardingStep,
+    setActiveNav,
     startNewSession,
     settings,
     updateSettings,
@@ -165,8 +168,16 @@ export const OnboardingWizard: React.FC = () => {
   const wasCalibratingRef = useRef(false);
 
   const isSimulator = settings.deviceSource === 'simulator';
-  const isBleConnected = !isSimulator && deviceStatus.connected;
+  const isBleConnected = settings.deviceSource === 'bluetooth' && deviceStatus.connected;
   const isStreamReady = isSimulator || isBleConnected;
+
+  const handleCloseWizard = () => {
+    wasCalibratingRef.current = false;
+    if (isCalibrating) {
+      cancelCalibration();
+    }
+    setActiveNav('session');
+  };
   const streamMode = deviceStatus.streamMode ?? 'idle';
   const isFitCheckMode = isBleConnected && streamMode === 'resist';
   const sdkAvailable =
@@ -492,95 +503,114 @@ export const OnboardingWizard: React.FC = () => {
     calibrationResult && isCalibrationValid(calibrationResult) ? calibrationResult : null;
 
   return (
-    <div className="min-h-full flex flex-col justify-center items-center p-6 max-w-5xl mx-auto animate-in fade-in duration-200">
-      {/* Top Stepper (Steps 2-5) */}
-      {onboardingStep !== 'welcome' && (
-        <div className="flex items-center gap-4 mb-8 text-xs font-semibold">
-          {/* Step 1: Подключение */}
-          <div className="flex items-center gap-2">
-            <span
-              className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
-                onboardingStep === 'connect'
-                  ? 'bg-[#FF7A2F] text-white'
-                  : 'bg-[#34D399] text-[#0B0F1A]'
+    <div className="min-h-full flex flex-col justify-start items-center p-6 max-w-5xl mx-auto animate-in fade-in duration-200">
+      {/* Persistent Top Wizard Bar with Stepper + Always-Accessible Close Button */}
+      <div className="w-full flex items-center justify-between gap-4 mb-6">
+        {onboardingStep === 'welcome' ? (
+          <span className="text-xs font-semibold text-[#6E7891]">
+            Мастер настройки FocusGlass
+          </span>
+        ) : (
+          <div className="flex items-center flex-wrap gap-3 sm:gap-4 text-xs font-semibold">
+            {/* Step 1: Подключение */}
+            <div className="flex items-center gap-2">
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
+                  onboardingStep === 'connect'
+                    ? 'bg-[#FF7A2F] text-white'
+                    : 'bg-[#34D399] text-[#0B0F1A]'
+                }`}
+              >
+                {onboardingStep === 'connect' ? '1' : <Check className="w-3.5 h-3.5 stroke-[3]" />}
+              </span>
+              <span className={onboardingStep === 'connect' ? 'text-[#EEF1F8]' : 'text-[#34D399]'}>
+                Подключение
+              </span>
+            </div>
+
+            <div
+              className={`w-6 sm:w-8 h-0.5 ${
+                onboardingStep === 'connect' ? 'bg-[#1A2236]' : 'bg-[#34D399]'
               }`}
-            >
-              {onboardingStep === 'connect' ? '1' : <Check className="w-3.5 h-3.5 stroke-[3]" />}
-            </span>
-            <span className={onboardingStep === 'connect' ? 'text-[#EEF1F8]' : 'text-[#34D399]'}>
-              Подключение
-            </span>
-          </div>
+            />
 
-          <div
-            className={`w-8 h-0.5 ${
-              onboardingStep === 'connect' ? 'bg-[#1A2236]' : 'bg-[#34D399]'
-            }`}
-          />
+            {/* Step 2: Проверка датчиков */}
+            <div className="flex items-center gap-2">
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
+                  onboardingStep === 'sensors'
+                    ? 'bg-[#FF7A2F] text-white'
+                    : onboardingStep === 'calibrating' || onboardingStep === 'done'
+                      ? 'bg-[#34D399] text-[#0B0F1A]'
+                      : 'bg-[#1A2236] text-[#6E7891]'
+                }`}
+              >
+                {onboardingStep === 'calibrating' || onboardingStep === 'done' ? (
+                  <Check className="w-3.5 h-3.5 stroke-[3]" />
+                ) : (
+                  '2'
+                )}
+              </span>
+              <span
+                className={
+                  onboardingStep === 'sensors'
+                    ? 'text-[#EEF1F8]'
+                    : onboardingStep === 'calibrating' || onboardingStep === 'done'
+                      ? 'text-[#34D399]'
+                      : 'text-[#6E7891]'
+                }
+              >
+                Проверка датчиков
+              </span>
+            </div>
 
-          {/* Step 2: Проверка датчиков */}
-          <div className="flex items-center gap-2">
-            <span
-              className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
-                onboardingStep === 'sensors'
-                  ? 'bg-[#FF7A2F] text-white'
-                  : onboardingStep === 'calibrating' || onboardingStep === 'done'
-                    ? 'bg-[#34D399] text-[#0B0F1A]'
-                    : 'bg-[#1A2236] text-[#6E7891]'
+            <div
+              className={`w-6 sm:w-8 h-0.5 ${
+                onboardingStep === 'done' ? 'bg-[#34D399]' : 'bg-[#1A2236]'
               }`}
-            >
-              {onboardingStep === 'calibrating' || onboardingStep === 'done' ? (
-                <Check className="w-3.5 h-3.5 stroke-[3]" />
-              ) : (
-                '2'
-              )}
-            </span>
-            <span
-              className={
-                onboardingStep === 'sensors'
-                  ? 'text-[#EEF1F8]'
-                  : onboardingStep === 'calibrating' || onboardingStep === 'done'
-                    ? 'text-[#34D399]'
-                    : 'text-[#6E7891]'
-              }
-            >
-              Проверка датчиков
-            </span>
-          </div>
+            />
 
-          <div
-            className={`w-8 h-0.5 ${
-              onboardingStep === 'done' ? 'bg-[#34D399]' : 'bg-[#1A2236]'
-            }`}
-          />
-
-          {/* Step 3: Калибровка */}
-          <div className="flex items-center gap-2">
-            <span
-              className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
-                onboardingStep === 'calibrating'
-                  ? 'bg-[#FF7A2F] text-white'
-                  : onboardingStep === 'done'
-                    ? 'bg-[#34D399] text-[#0B0F1A]'
-                    : 'bg-[#1A2236] text-[#6E7891]'
-              }`}
-            >
-              {onboardingStep === 'done' ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : '3'}
-            </span>
-            <span
-              className={
-                onboardingStep === 'calibrating'
-                  ? 'text-[#EEF1F8]'
-                  : onboardingStep === 'done'
-                    ? 'text-[#34D399]'
-                    : 'text-[#6E7891]'
-              }
-            >
-              Калибровка
-            </span>
+            {/* Step 3: Калибровка */}
+            <div className="flex items-center gap-2">
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
+                  onboardingStep === 'calibrating'
+                    ? 'bg-[#FF7A2F] text-white'
+                    : onboardingStep === 'done'
+                      ? 'bg-[#34D399] text-[#0B0F1A]'
+                      : 'bg-[#1A2236] text-[#6E7891]'
+                }`}
+              >
+                {onboardingStep === 'done' ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : '3'}
+              </span>
+              <span
+                className={
+                  onboardingStep === 'calibrating'
+                    ? 'text-[#EEF1F8]'
+                    : onboardingStep === 'done'
+                      ? 'text-[#34D399]'
+                      : 'text-[#6E7891]'
+                }
+              >
+                Калибровка
+              </span>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+
+        <button
+          type="button"
+          onClick={handleCloseWizard}
+          aria-label="Закрыть мастер настройки"
+          title="Закрыть мастер настройки и вернуться к сессии"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#131A2A] hover:bg-[#1A2236] border border-white/10 text-xs font-semibold text-[#C9D1E3] hover:text-[#EEF1F8] transition-colors cursor-pointer shrink-0"
+        >
+          <X className="w-3.5 h-3.5" />
+          <span>Закрыть</span>
+        </button>
+      </div>
+
+      <div className="w-full flex-1 flex flex-col justify-center items-center">
 
       {/* STEP 1: 01 Приветствие */}
       {onboardingStep === 'welcome' && (
@@ -666,7 +696,7 @@ export const OnboardingWizard: React.FC = () => {
             <div className="relative rounded-[24px] overflow-hidden border border-white/10 bg-[#131A2A] shadow-2xl max-w-sm">
               <img
                 src={headbandHero}
-                alt="BrainBit Headband"
+                alt="Нейрообруч BrainBit"
                 className="w-full h-auto object-cover"
               />
             </div>
@@ -1334,7 +1364,7 @@ export const OnboardingWizard: React.FC = () => {
               <div>
                 <span className="text-[11px] font-bold text-[#FF7A2F] uppercase tracking-wider">
                   КАЛИБРОВКА · {calibrationDurationSeconds} СЕКУНД (
-                  {settings.mode === 'concentration' ? 'ФОКУС / BETA' : 'СПОКОЙСТВИЕ / ALPHA'})
+                  {settings.mode === 'concentration' ? 'ФОКУС · БЕТА' : 'СПОКОЙСТВИЕ · АЛЬФА'})
                 </span>
                 <h2 className="text-xl font-bold text-[#EEF1F8] mt-1">
                   Запоминаем вашу личную норму
@@ -1573,6 +1603,22 @@ export const OnboardingWizard: React.FC = () => {
                 </div>
               </div>
 
+              {/* Personal Individual Alpha Frequency (IAF) Callout */}
+              {typeof validDoneResult.iafHz === 'number' &&
+                Number.isFinite(validDoneResult.iafHz) && (
+                  <div className="p-3.5 rounded-xl bg-[#A78BFA]/10 border border-[#A78BFA]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 text-[#DDD6FE]">
+                      <Waves className="w-4 h-4 text-[#A78BFA] shrink-0" />
+                      <span className="font-semibold">
+                        Личная альфа-частота (IAF): {validDoneResult.iafHz.toFixed(1)} Гц
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-[#C4B5FD]">
+                      Частотные полосы θ/α/β сдвинуты под ваш пик альфа-ритма
+                    </span>
+                  </div>
+                )}
+
               {/* Info Callout */}
               <div className="p-4 rounded-xl bg-[#1A2236] border border-white/5 flex items-start gap-3 text-xs text-[#A3ACC2] leading-relaxed">
                 <Info className="w-4 h-4 text-[#38BDF8] shrink-0 mt-0.5" />
@@ -1606,6 +1652,7 @@ export const OnboardingWizard: React.FC = () => {
           )}
         </div>
       )}
+      </div>
     </div>
   );
 };

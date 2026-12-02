@@ -1,5 +1,6 @@
 import type {
   BiofeedbackFeedbackState,
+  DeviceSource,
   ElectrodeSignalQuality,
   PresetState,
 } from './eegTypes';
@@ -15,7 +16,7 @@ export const SYNC_COMMAND_EVENT = 'fg://command';
 export const SYNC_REQUEST_EVENT = 'fg://request-state';
 
 export type TrainingMode = 'concentration' | 'relaxation';
-export type DeviceSourceName = 'simulator' | 'bluetooth';
+export type DeviceSourceName = DeviceSource;
 
 export interface SyncSnapshot {
   /** Strictly increasing per publisher; receivers drop anything that is not newer. */
@@ -69,6 +70,8 @@ function isFeedbackState(value: unknown): value is BiofeedbackFeedbackState {
     isFiniteNumber(value.currentMetric) &&
     isFiniteNumber(value.smoothedMetric) &&
     (value.effectiveThreshold === undefined || isFiniteNumber(value.effectiveThreshold)) &&
+    (value.effectiveUpperThreshold === undefined || isFiniteNumber(value.effectiveUpperThreshold)) &&
+    (value.corridorActive === undefined || isBool(value.corridorActive)) &&
     (value.personalDeviation === undefined || isFiniteNumber(value.personalDeviation)) &&
     isFiniteNumber(value.deficit) &&
     isFiniteNumber(value.overlayOpacity) &&
@@ -99,7 +102,9 @@ export function isSyncSnapshot(value: unknown): value is SyncSnapshot {
     isFiniteNumber(value.seq) &&
     isFeedbackState(value.feedback) &&
     (value.mode === 'concentration' || value.mode === 'relaxation') &&
-    (value.deviceSource === 'simulator' || value.deviceSource === 'bluetooth') &&
+    (value.deviceSource === 'simulator' ||
+      value.deviceSource === 'bluetooth' ||
+      value.deviceSource === 'external') &&
     isFiniteNumber(value.threshold) &&
     isBool(value.streamActive) &&
     isSignalQuality(value.signalQuality) &&

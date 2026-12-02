@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EEGSignalProcessor } from '../../src/services/eegSignalProcessor.ts';
+import { BiofeedbackEngine } from '../../src/services/biofeedbackEngine.ts';
 import { SimulationEngine } from '../../src/services/simulationEngine.ts';
+import type { EEGTelemetry } from '../../src/services/eegTypes.ts';
 
 const ALL_OK = { t3: true, t4: true, o1: true, o2: true };
 
@@ -196,5 +198,124 @@ describe('EEGSignalProcessor — Bipolar Montage, 50 Hz Notch & Spectral Powers'
       lastSnap.spectrum.beta > 85,
       `Expected 20 Hz Beta passband preserved (> 85%), got ${lastSnap.spectrum.beta}%`
     );
+  });
+
+  it('isolates 25 Hz High-Beta temporalis EMG so it does NOT inflate Focus or crush Calm', () => {
+    const dsp = new EEGSignalProcessor(250);
+    const fs = 250;
+    let lastSnap = dsp.processSample({ t3: 0, t4: 0, o1: 0, o2: 0 }, ALL_OK);
+
+    // 1.5 s of 18 uV 10 Hz occipital Alpha + strong 32 uV 25 Hz temporalis EMG spike
+    for (let n = 1; n < 375; n++) {
+      const t = n / fs;
+      const alpha10 = 18 * Math.sin(2 * Math.PI * 10 * t);
+      const emg25 = 32 * Math.sin(2 * Math.PI * 25 * t);
+      lastSnap = dsp.processSample(
+        {
+          t3: -emg25,
+          t4: -emg25,
+          o1: alpha10,
+          o2: alpha10,
+        },
+        ALL_OK
+      );
+    }
+
+    const s = lastSnap.spectrum;
+    assert.ok((s.highBeta ?? 0) > 60, `Expected dominant High-Beta EMG > 60%, got ${s.highBeta}%`);
+    assert.ok((s.lowBeta ?? 100) < 10, `Expected low cognitive Low-Beta < 10%, got ${s.lowBeta}%`);
+    assert.ok(
+      Math.abs((s.lowBeta ?? 0) + (s.highBeta ?? 0) - s.beta) <= 0.15,
+      `Expected beta === lowBeta + highBeta (${s.lowBeta} + ${s.highBeta} vs ${s.beta})`
+    );
+    assert.ok(
+      Math.abs(s.theta + s.alpha + s.beta - 100) <= 0.2,
+      `Expected theta + alpha + beta === 100% (got ${s.theta + s.alpha + s.beta})`
+    );
+    assert.ok(lastSnap.emgHighBetaRatio > 5, `Expected elevated emgHighBetaRatio, got ${lastSnap.emgHighBetaRatio}`);
+    assert.ok(
+      lastSnap.estimatedConcentration < 15,
+      `25 Hz EMG must NOT inflate Focus (got ${lastSnap.estimatedConcentration})`
+    );
+    assert.ok(
+      lastSnap.estimatedRelaxation > 70,
+      `25 Hz EMG must NOT crush Alpha Calm (got ${lastSnap.estimatedRelaxation})`
+    );
+  });
+
+  it('auto-detects 11.0 Hz occipital Alpha IAF during calibration and dynamically shifts personal bands', () => {
+    const dsp = new EEGSignalProcessor(250);
+    const fs = 250;
+    const framesWithBins: EEGTelemetry[] = [];
+    const rawOnlyFrames: EEGTelemetry[] = [];
+
+    // 2.0 s (500 samples) of prominent 11.0 Hz occipital Alpha + mild 6 Hz Theta and 17 Hz Low-Beta
+    for (let n = 0; n < 500; n++) {
+      const t = n / fs;
+      const alpha11 = 26 * Math.sin(2 * Math.PI * 11.0 * t);
+      const theta6 = 7 * Math.sin(2 * Math.PI * 6.0 * t);
+      const lowBeta17 = 6 * Math.sin(2 * Math.PI * 17.0 * t);
+      const rawChannels = {
+        t3: -lowBeta17,
+        t4: -lowBeta17,
+        o1: alpha11 + theta6,
+        o2: alpha11 + theta6,
+      };
+      const frame = dsp.toTelemetryFrame({
+        timestamp: 1000 + n * 4,
+        rawChannels,
+        signalQuality: ALL_OK,
+      });
+      framesWithBins.push(frame);
+      rawOnlyFrames.push({
+        timestamp: frame.timestamp,
+        rawChannels,
+        concentration: frame.concentration,
+        relaxation: frame.relaxation,
+        signalQuality: ALL_OK,
+        isArtifact: false,
+      });
+    }
+
+    const bins = dsp.getLatestSpectrumBins();
+    assert.equal(bins.length, 27, 'Expected 27 integer Goertzel bins (4..30 Hz)');
+    assert.equal(bins[0].freqHz, 4);
+    assert.equal(bins[bins.length - 1].freqHz, 30);
+
+    const directIaf = dsp.estimateIafHz();
+    assert.ok(
+      directIaf !== null && Math.abs(directIaf - 11.0) <= 0.3,
+      `Expected direct IAF ≈ 11.0 Hz, got ${directIaf}`
+    );
+
+    const calFromBins = BiofeedbackEngine.calibrateBaseline(framesWithBins, 'relaxation');
+    assert.ok(
+      calFromBins.iafHz !== undefined && Math.abs(calFromBins.iafHz - 11.0) <= 0.3,
+      `Expected calibration IAF (from bins) ≈ 11.0 Hz, got ${calFromBins.iafHz}`
+    );
+
+    const calFromRaw = BiofeedbackEngine.calibrateBaseline(rawOnlyFrames, 'relaxation');
+    assert.ok(
+      calFromRaw.iafHz !== undefined && Math.abs(calFromRaw.iafHz - 11.0) <= 0.3,
+      `Expected calibration IAF (raw fallback) ≈ 11.0 Hz, got ${calFromRaw.iafHz}`
+    );
+
+    // Apply personal IAF = 11.0 Hz -> Alpha [9..13], Theta [5..8], LowBeta [14..21], HighBeta [22..30]
+    dsp.setPersonalIafHz(11.0);
+    assert.equal(dsp.getPersonalIafHz(), 11.0);
+    assert.deepEqual(dsp.getBandBounds(), {
+      theta: [5, 8],
+      alpha: [9, 13],
+      lowBeta: [14, 21],
+      highBeta: [22, 30],
+    });
+    dsp.setPersonalIafHz(null);
+    assert.equal(dsp.getPersonalIafHz(), null);
+    assert.deepEqual(dsp.getBandBounds(), {
+      theta: [4, 7],
+      alpha: [8, 13],
+      lowBeta: [14, 21],
+      highBeta: [22, 30],
+    });
   });
 });

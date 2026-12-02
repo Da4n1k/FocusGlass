@@ -7,6 +7,7 @@ mod distraction;
 mod error;
 #[cfg(target_os = "linux")]
 mod linux_blur;
+mod network_bridge;
 mod overlay;
 mod screen_blur;
 mod storage;
@@ -50,6 +51,9 @@ pub fn request_quit(app: &AppHandle) {
         .emit_to(overlay::MAIN_LABEL, overlay::EVENT_QUIT_REQUESTED, ())
         .is_err()
     {
+        if let Some(bridge) = app.try_state::<network_bridge::NetworkBridgeState>() {
+            bridge.stop();
+        }
         if let Some(recorder) = app.try_state::<Arc<bci::EegDumpRecorder>>() {
             let _ = recorder.stop();
         }
@@ -64,6 +68,9 @@ pub fn request_quit(app: &AppHandle) {
         .name("focusglass-quit-watchdog".to_string())
         .spawn(move || {
             thread::sleep(QUIT_GRACE_PERIOD);
+            if let Some(bridge) = handle.try_state::<network_bridge::NetworkBridgeState>() {
+                bridge.stop();
+            }
             if let Some(recorder) = handle.try_state::<Arc<bci::EegDumpRecorder>>() {
                 let _ = recorder.stop();
             }
@@ -73,6 +80,9 @@ pub fn request_quit(app: &AppHandle) {
             handle.exit(0);
         });
     if spawned.is_err() {
+        if let Some(bridge) = app.try_state::<network_bridge::NetworkBridgeState>() {
+            bridge.stop();
+        }
         if let Some(recorder) = app.try_state::<Arc<bci::EegDumpRecorder>>() {
             let _ = recorder.stop();
         }
@@ -198,6 +208,7 @@ fn main() {
 
     let result = tauri::Builder::default()
         .manage(commands::DeviceManagerState::default())
+        .manage(network_bridge::NetworkBridgeState::default())
         .manage(commands::RestoreShortcutState::default())
         .manage(overlay::OverlayState::default())
         .manage(commands::HudRestoreState::default())
@@ -240,6 +251,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_device_status,
             commands::set_device_source,
+            commands::get_network_bridge_status,
+            commands::set_network_bridge_config,
             commands::scan_brainbit_devices,
             commands::connect_brainbit,
             commands::disconnect_brainbit,

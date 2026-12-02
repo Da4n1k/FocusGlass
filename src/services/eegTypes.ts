@@ -24,10 +24,21 @@ export interface ChannelResistanceKOhm {
   o2: number | null;
 }
 
+export type DeviceSource = 'simulator' | 'bluetooth' | 'external';
+
 export interface SpectralBandPowers {
-  theta: number; // Relative power % (4 - 7 Hz)
-  alpha: number; // Relative power % (8 - 13 Hz)
-  beta: number;  // Relative power % (14 - 30 Hz)
+  theta: number;     // Relative power % (default 4 - 7 Hz, shifts dynamically with IAF)
+  alpha: number;     // Relative power % (default 8 - 13 Hz, shifts dynamically with IAF)
+  beta: number;      // Relative power % (lowBeta + highBeta; backward-compatible total Beta)
+  lowBeta?: number;  // Cognitive Low/Mid-Beta relative power % (13 - 21 Hz)
+  highBeta?: number; // High-Beta / temporalis EMG relative power % (22 - 30 Hz)
+}
+
+export type BandPowers = SpectralBandPowers;
+
+export interface SpectrumBin {
+  freqHz: number;
+  powerUv2: number;
 }
 
 export interface RawBrainBitPacket {
@@ -40,12 +51,42 @@ export interface RawBrainBitPacket {
 export interface EEGTelemetry {
   timestamp: number;
   rawChannels: RawEEGChannels;
-  concentration: number; // Beta-based index: 0 - 100%
+  concentration: number; // Cognitive Low/Mid-Beta-based index: 0 - 100%
   relaxation: number;    // Alpha-based index: 0 - 100%
   signalQuality: ElectrodeSignalQuality;
   resistanceKOhm?: ChannelResistanceKOhm;
   spectrum?: SpectralBandPowers;
-  isArtifact: boolean;   // EMG / EOG artifact flag
+  bandPowers?: SpectralBandPowers;
+  spectrumBins?: SpectrumBin[];
+  iafHz?: number;            // Active personal Individual Alpha Frequency (7.5 - 13.5 Hz)
+  emgHighBetaRatio?: number; // highBeta / (lowBeta + 1e-6) muscle-tension indicator
+  isArtifact: boolean;       // EMG / EOG artifact flag
+}
+
+export interface ExternalBridgeFrame {
+  lowerBound: number;
+  upperBound: number;
+  currentValue: number;
+  invert?: boolean;
+  timestampMs: number;
+  protocol: 'udp' | 'ws';
+}
+
+export interface NetworkBridgeConfig {
+  enabled: boolean;
+  udpPort: number;
+  wsPort: number;
+}
+
+export interface NetworkBridgeStatus {
+  enabled: boolean;
+  udpPort: number;
+  wsPort: number;
+  udpActive: boolean;
+  wsActive: boolean;
+  packetsReceived: number;
+  lastFrame?: ExternalBridgeFrame | null;
+  lastError?: string | null;
 }
 
 export type FeedbackStyle = 'dimming' | 'blur' | 'distracting_only';
@@ -68,8 +109,12 @@ export type OverlayVisualMode =
 
 export interface FocusGlassSettings {
   mode: 'concentration' | 'relaxation';
-  deviceSource: 'simulator' | 'bluetooth';
-  threshold: number;             // Target threshold % [10, 95] (default: 60)
+  deviceSource: DeviceSource;
+  threshold: number;             // Target lower threshold % [10, 95] (default: 60)
+  corridorEnabled: boolean;      // Two-sided target corridor [threshold..upperThreshold] (default: false)
+  upperThreshold: number;        // Target upper corridor bound % [15, 100], >= threshold + 5 (default: 100)
+  manualControlEnabled: boolean; // Manual 0..100 metric slider override in simulator mode (default: false)
+  manualMetricValue: number;     // Manual metric override value [0, 100] (default: 70)
   sensitivitySeconds: number;    // Moving average window [0.001, 10.0]s (default: 2.0)
   dimmingMaxOpacity: number;     // Maximum screen dimming opacity [0.05, 0.95] (default: 0.70)
   blurRadius: number;            // Maximum vignette / dense / distractor blur [0, 32]px (default: 16)
@@ -78,18 +123,22 @@ export interface FocusGlassSettings {
   distractorPatterns: string[];  // Substrings matched against process name / window title
   audioFeedbackEnabled: boolean; // Filtered pink-noise biofeedback modulation
   audioVolume: number;           // Master volume of audio feedback [0.0, 1.0] (default: 1.0)
-  invertReaction: boolean;       // Dim when the metric rises ABOVE the threshold instead of below it
+  invertReaction: boolean;       // Dim when the metric rises ABOVE the threshold (or INSIDE corridor)
   glassOpacity: number;          // UI panel translucency [0.1, 1.0] (default: 0.85)
   feedbackStyle?: FeedbackStyle; // Visual feedback presentation mode
   artifactFilterEnabled?: boolean; // Freeze biofeedback opacity during EMG/EOG bursts
 }
 
+export type BiofeedbackSettings = FocusGlassSettings;
+
 export interface BiofeedbackFeedbackState {
   currentMetric: number;     // Active display score (personalized 0–100 when calibrated)
   smoothedMetric: number;    // Moving average display score
-  effectiveThreshold?: number; // Cutoff mapped into the same scale as currentMetric
+  effectiveThreshold?: number; // Lower cutoff mapped into the same scale as currentMetric
+  effectiveUpperThreshold?: number; // Upper corridor cutoff mapped into the same scale as currentMetric
+  corridorActive?: boolean;    // True when two-sided corridor evaluation is active
   personalDeviation?: number;  // Signed personal-norm deviation in -100…+100
-  deficit: number;           // Deficit below threshold in [0.0, 1.0]
+  deficit: number;           // Active out-of-target deviation in [0.0, 1.0]
   overlayOpacity: number;    // Screen dimmer opacity [0.0, dimmingMaxOpacity]
   blurRadius: number;        // Screen vignette blur radius in px
   audioVolume: number;       // Audio biofeedback volume [0.0, 1.0]
@@ -97,6 +146,8 @@ export interface BiofeedbackFeedbackState {
   isContactOk: boolean;      // True when all 4 electrodes have skin contact
   isArtifactFrozen: boolean; // True when EMG/EOG burst suspends opacity updates
 }
+
+export type FeedbackState = BiofeedbackFeedbackState;
 
 export type DeviceConnectionState =
   | 'simulated'
@@ -109,7 +160,7 @@ export type BrainBitStreamMode = 'idle' | 'resist' | 'signal';
 
 export interface DeviceStatus {
   connected: boolean;
-  deviceSource: 'simulator' | 'bluetooth';
+  deviceSource: DeviceSource;
   connectionState?: DeviceConnectionState;
   batteryPercentage: number;
   deviceName: string;
@@ -217,7 +268,7 @@ export interface SessionRecord extends SessionStatistics {
   startedAt: string;
   endedAt: string;
   mode: 'concentration' | 'relaxation';
-  deviceSource: 'simulator' | 'bluetooth';
+  deviceSource: DeviceSource;
   threshold: number;
   timeline?: FocusTimelinePoint[];
 }
@@ -237,8 +288,10 @@ export interface CalibrationResult {
   validSampleRatio: number;
   mode?: 'concentration' | 'relaxation';
   sampleCount?: number;
-  deviceSource?: 'simulator' | 'bluetooth';
+  deviceSource?: DeviceSource;
   calibratedAt?: string;
+  /** Detected Individual Alpha Frequency (7.5 - 13.5 Hz) when occipital peak is clear. */
+  iafHz?: number;
 }
 
 /** Rectangle in physical pixels. */

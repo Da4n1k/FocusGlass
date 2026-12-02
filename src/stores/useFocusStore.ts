@@ -5,6 +5,7 @@ import type {
   BiofeedbackFeedbackState,
   SessionStatistics,
   SessionRecord,
+  DeviceSource,
   DeviceStatus,
   PresetState,
   CalibrationResult,
@@ -12,6 +13,8 @@ import type {
   FocusTimelinePoint,
   ForegroundWindowInfo,
   HudAction,
+  NetworkBridgeConfig,
+  NetworkBridgeStatus,
   OverlayFrame,
   BrainBitStreamMode,
   ChannelResistanceKOhm,
@@ -40,59 +43,135 @@ import {
 } from '../services/sessionRepository';
 
 const SETTINGS_STORAGE_KEY = 'focusglass.settings.v1';
-const CALIBRATION_STORAGE_KEY = 'focusglass.calibration.v1';
+const LEGACY_CALIBRATION_STORAGE_KEY = 'focusglass.calibration.v1';
+const CALIBRATION_STORAGE_PREFIX = 'focusglass.calibration.v2.';
 /** Сессии короче этого значения в историю не попадают. */
 const MIN_SESSION_SECONDS = 3;
 const AUTOSAVE_INTERVAL_MS = 5000;
 /** Период публикации состояния БОС в единое окно оверлея (~15 Гц). */
 const OVERLAY_PUBLISH_INTERVAL_MS = 66;
 
+const DEFAULT_NETWORK_BRIDGE_STATUS: NetworkBridgeStatus = {
+  enabled: false,
+  udpPort: 17890,
+  wsPort: 17891,
+  udpActive: false,
+  wsActive: false,
+  packetsReceived: 0,
+  lastFrame: null,
+  lastError: null,
+};
+
 const hasWindow = typeof window !== 'undefined';
 const isTauri = tauriBridge.isTauri();
 
-function loadPersistedCalibration(): CalibrationResult | null {
-  if (!hasWindow || !window.localStorage) return null;
+const inMemoryCalibrations: Partial<Record<DeviceSource, CalibrationResult>> = {};
+
+function getBrowserLocalStorage(): Storage | null {
   try {
-    const parsed = JSON.parse(
-      window.localStorage.getItem(CALIBRATION_STORAGE_KEY) ?? 'null'
-    ) as CalibrationResult | null;
-    if (
-      !parsed ||
-      !Number.isFinite(parsed.baselineFocus) ||
-      !Number.isFinite(parsed.baselineRelaxation) ||
-      !Number.isFinite(parsed.variabilityFocus) ||
-      !Number.isFinite(parsed.variabilityRelaxation) ||
-      !Number.isFinite(parsed.recommendedThreshold) ||
-      (parsed.sampleCount ?? 0) <= 0
-    ) {
-      return null;
-    }
-    return parsed;
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
   } catch {
     return null;
   }
 }
 
-function savePersistedCalibration(calibration: CalibrationResult): void {
-  if (!hasWindow || !window.localStorage) return;
+function calibrationStorageKey(source: DeviceSource): string {
+  return `${CALIBRATION_STORAGE_PREFIX}${source}`;
+}
+
+function isValidCalibrationRecord(parsed: unknown): parsed is CalibrationResult {
+  if (typeof parsed !== 'object' || parsed === null) return false;
+  const cal = parsed as CalibrationResult;
+  return (
+    Number.isFinite(cal.baselineFocus) &&
+    Number.isFinite(cal.baselineRelaxation) &&
+    Number.isFinite(cal.variabilityFocus) &&
+    Number.isFinite(cal.variabilityRelaxation) &&
+    Number.isFinite(cal.recommendedThreshold) &&
+    (cal.sampleCount ?? 0) > 0 &&
+    (cal.iafHz === undefined || (Number.isFinite(cal.iafHz) && cal.iafHz >= 7.5 && cal.iafHz <= 13.5))
+  );
+}
+
+function loadPersistedCalibration(source: DeviceSource): CalibrationResult | null {
+  const storage = getBrowserLocalStorage();
+  if (!storage) {
+    return inMemoryCalibrations[source] ? { ...inMemoryCalibrations[source]! } : null;
+  }
   try {
-    window.localStorage.setItem(CALIBRATION_STORAGE_KEY, JSON.stringify(calibration));
+    const rawV2 = storage.getItem(calibrationStorageKey(source));
+    if (rawV2) {
+      const parsed: unknown = JSON.parse(rawV2);
+      if (isValidCalibrationRecord(parsed) && (!parsed.deviceSource || parsed.deviceSource === source)) {
+        const normalized: CalibrationResult = { ...parsed, deviceSource: source };
+        inMemoryCalibrations[source] = normalized;
+        return normalized;
+      }
+    }
+
+    // Migrate legacy single-key calibration ONLY if its deviceSource strictly matches `source`.
+    const rawLegacy = storage.getItem(LEGACY_CALIBRATION_STORAGE_KEY);
+    if (rawLegacy) {
+      const legacyParsed: unknown = JSON.parse(rawLegacy);
+      if (isValidCalibrationRecord(legacyParsed) && legacyParsed.deviceSource === source) {
+        const normalized: CalibrationResult = { ...legacyParsed, deviceSource: source };
+        try {
+          storage.setItem(calibrationStorageKey(source), JSON.stringify(normalized));
+        } catch {
+          // Ignore quota errors during migration
+        }
+        inMemoryCalibrations[source] = normalized;
+        return normalized;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedCalibration(source: DeviceSource, calibration: CalibrationResult): void {
+  const normalized: CalibrationResult = { ...calibration, deviceSource: source };
+  inMemoryCalibrations[source] = normalized;
+  const storage = getBrowserLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(calibrationStorageKey(source), JSON.stringify(normalized));
   } catch {
     // Keep the active in-memory baseline if browser storage is unavailable.
   }
 }
 
+function clearPersistedCalibration(source: DeviceSource): void {
+  delete inMemoryCalibrations[source];
+  const storage = getBrowserLocalStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(calibrationStorageKey(source));
+    const rawLegacy = storage.getItem(LEGACY_CALIBRATION_STORAGE_KEY);
+    if (rawLegacy) {
+      const legacyParsed: unknown = JSON.parse(rawLegacy);
+      if (isValidCalibrationRecord(legacyParsed) && legacyParsed.deviceSource === source) {
+        storage.removeItem(LEGACY_CALIBRATION_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function loadPersistedSettings(): FocusGlassSettings {
-  if (!hasWindow || !window.localStorage) {
+  const storage = getBrowserLocalStorage();
+  if (!storage) {
     return { ...DEFAULT_SETTINGS };
   }
   try {
-    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    const raw = storage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     // localStorage is untrusted (hand-edited, older schema, corrupted): validate every field.
     return {
       ...sanitizeSettings(JSON.parse(raw) as unknown),
-      // Always start in simulator until physical BrainBit session is explicitly selected
+      // Always start in simulator until physical BrainBit or external bridge session is explicitly selected
       deviceSource: 'simulator',
     };
   } catch {
@@ -101,9 +180,10 @@ function loadPersistedSettings(): FocusGlassSettings {
 }
 
 function savePersistedSettings(settings: FocusGlassSettings): void {
-  if (!hasWindow || !window.localStorage) return;
+  const storage = getBrowserLocalStorage();
+  if (!storage) return;
   try {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {
     // Ignore storage quota errors
   }
@@ -136,27 +216,6 @@ export interface UiNotice {
 
 export type { FocusTimelinePoint };
 
-function generateInitialTimeline(threshold: number): FocusTimelinePoint[] {
-  const points: FocusTimelinePoint[] = [];
-  const now = Date.now();
-  // 24 points spanning the last 10 minutes (each ~25 seconds)
-  const baseCurve = [
-    68, 72, 75, 76, 78, 80, 77, 72, 64, 48, 42, 58, 68, 75, 79, 82, 80, 78, 62, 50, 46, 60, 72, 78
-  ];
-  for (let i = 0; i < baseCurve.length; i++) {
-    const val = baseCurve[i];
-    const ts = now - (baseCurve.length - 1 - i) * 25000;
-    const d = new Date(ts);
-    points.push({
-      time: d.toLocaleTimeString('ru-RU', { minute: '2-digit', second: '2-digit' }),
-      timestamp: ts,
-      focus: val,
-      isDip: val < threshold,
-    });
-  }
-  return points;
-}
-
 interface FocusStoreState {
   // Navigation & Redesign Screens
   activeNav: 'session' | 'history' | 'device' | 'settings' | 'onboarding' | 'summary';
@@ -179,6 +238,8 @@ interface FocusStoreState {
   // Settings
   settings: FocusGlassSettings;
   updateSettings: (newSettings: Partial<FocusGlassSettings>) => void;
+  resetSettings: () => void;
+  resetSettingsPreserveDevice: () => void;
 
   // View & Window
   isTauri: boolean;
@@ -261,7 +322,13 @@ interface FocusStoreState {
   startCalibration: (durationSeconds?: 10 | 30) => void;
   cancelCalibration: () => void;
   applyCalibration: () => void;
+  resetCalibration: () => void;
   activeCalibration: CalibrationResult | null;
+
+  // External UDP/WebSocket Network Bridge
+  networkBridgeStatus: NetworkBridgeStatus;
+  refreshNetworkBridgeStatus: () => Promise<void>;
+  setNetworkBridgeConfig: (config: NetworkBridgeConfig) => Promise<void>;
 
   // Prerecorded Neurotech/BrainBit stream playback
   recording: EEGRecording | null;
@@ -280,7 +347,13 @@ interface FocusStoreState {
 export const useFocusStore = create<FocusStoreState>((set, get) => {
   const initialSettings = loadPersistedSettings();
   const playback = new RecordingPlayback();
-  const storedCalibration = loadPersistedCalibration();
+  const syncCalibrationForSource = (source: DeviceSource): CalibrationResult | null => {
+    const matching = loadPersistedCalibration(source);
+    simulationEngine.setPersonalCalibration(matching);
+    simulationEngine.setPersonalIafHz(matching?.iafHz ?? null);
+    return matching;
+  };
+  const storedCalibration = syncCalibrationForSource(initialSettings.deviceSource);
   const sessions = createSessionRepository();
   const fitStability = new FitStabilityTracker();
   let simulatorWasPausedBeforePlayback: boolean | null = null;
@@ -324,8 +397,9 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     suppressForUi: boolean = false
   ): StabilizedOverlayVisuals => {
     const isSimulator = settings.deviceSource === 'simulator';
-    const streamActive = isSimulator || deviceStatus.connected;
-    const isFitCheckActive = !isSimulator && deviceStatus.streamMode === 'resist';
+    const isExternal = settings.deviceSource === 'external';
+    const streamActive = isSimulator || (isExternal ? feedbackState.isContactOk : deviceStatus.connected);
+    const isFitCheckActive = settings.deviceSource === 'bluetooth' && deviceStatus.streamMode === 'resist';
     const hardClear =
       !streamActive || isFitCheckActive || !feedbackState.isContactOk || suppressForUi;
     const canDim = !hardClear && feedbackState.isContactOk && feedbackState.isDimmingActive;
@@ -381,8 +455,6 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     }
   };
 
-  if (storedCalibration) simulationEngine.setPersonalCalibration(storedCalibration);
-
   const showNotice = (kind: UiNotice['kind'], text: string): void => {
     noticeCounter += 1;
     set({ notice: { id: noticeCounter, kind, text } });
@@ -425,7 +497,8 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     const state = get();
     const { feedbackState, settings, deviceStatus, telemetry, foregroundWindow } = state;
     const isSimulator = settings.deviceSource === 'simulator';
-    const streamActive = isSimulator || deviceStatus.connected;
+    const isExternal = settings.deviceSource === 'external';
+    const streamActive = isSimulator || (isExternal ? feedbackState.isContactOk : deviceStatus.connected);
     const visuals = latestOverlayVisuals;
     const hasVisibleDistractors =
       settings.overlayMode === 'distractors' &&
@@ -543,15 +616,24 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     const canRecordTimeline =
       !state.isPaused &&
       !isSummaryOrEnded &&
-      (state.settings.deviceSource === 'simulator' || hasContactSignal);
+      (state.settings.deviceSource === 'simulator' ||
+        (state.settings.deviceSource === 'external'
+          ? feedbackState.isContactOk
+          : hasContactSignal));
 
     if (canRecordTimeline && now - lastTimelineSample >= 1000) {
       lastTimelineSample = now;
       const currentMetric = Math.round(feedbackState.smoothedMetric);
-      const effectiveThreshold = feedbackState.effectiveThreshold ?? state.settings.threshold;
+      const lower = feedbackState.effectiveThreshold ?? state.settings.threshold;
+      const upper = feedbackState.effectiveUpperThreshold ?? state.settings.upperThreshold;
+      const corridorActive = Boolean(feedbackState.corridorActive);
       const isDip = state.settings.invertReaction
-        ? currentMetric > effectiveThreshold
-        : currentMetric < effectiveThreshold;
+        ? corridorActive
+          ? currentMetric > lower && currentMetric < upper
+          : currentMetric > lower
+        : corridorActive
+          ? currentMetric < lower || currentMetric > upper
+          : currentMetric < lower;
       const newPoint: FocusTimelinePoint = {
         time: new Date().toLocaleTimeString('ru-RU', { minute: '2-digit', second: '2-digit' }),
         timestamp: now,
@@ -615,6 +697,27 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       simulationEngine.ingestExternalTelemetry(packet);
     }
   });
+
+  void tauriBridge.listenExternalBridgeFrame((frame) => {
+    set((prev) => ({
+      networkBridgeStatus: {
+        ...prev.networkBridgeStatus,
+        packetsReceived: prev.networkBridgeStatus.packetsReceived + 1,
+        lastFrame: frame,
+        lastError: null,
+      },
+    }));
+    if (get().settings.deviceSource === 'external') {
+      simulationEngine.ingestExternalFrame(frame);
+    }
+  });
+
+  if (isTauri) {
+    void tauriBridge.getNetworkBridgeStatus().then(
+      (networkBridgeStatus) => set({ networkBridgeStatus }),
+      () => undefined
+    );
+  }
 
   void tauriBridge.onBrainBitRawSignal((packet) => {
     if (get().settings.deviceSource === 'bluetooth') {
@@ -781,10 +884,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     },
     onboardingStep: 'welcome',
     setOnboardingStep: (step) => set({ onboardingStep: step }),
-    focusTimeline:
-      initialSettings.deviceSource === 'bluetooth'
-        ? []
-        : generateInitialTimeline(initialSettings.threshold),
+    focusTimeline: [],
     lastCompletedSession: null,
     isSessionEnded: false,
     isGentleAlertDismissed: false,
@@ -850,7 +950,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       if (simulationEngine.getIsPaused()) {
         simulationEngine.togglePause();
       }
-      const isBluetooth = get().settings.deviceSource === 'bluetooth';
+      const isNonSimulator = get().settings.deviceSource !== 'simulator';
       get().resetSession(false);
       set({
         activeNav: 'session',
@@ -859,7 +959,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         isGentleAlertDismissed: false,
         isSessionEnded: false,
         isPaused: false,
-        ...(isBluetooth
+        ...(isNonSimulator
           ? {
               telemetry: null,
               feedbackState: {
@@ -880,6 +980,18 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     },
 
     settings: initialSettings,
+
+    resetSettings: () => {
+      const currentDeviceSource = get().settings.deviceSource;
+      get().updateSettings({
+        ...DEFAULT_SETTINGS,
+        deviceSource: currentDeviceSource,
+      });
+    },
+
+    resetSettingsPreserveDevice: () => {
+      get().resetSettings();
+    },
 
     updateSettings: (newSettings) => {
       const current = get().settings;
@@ -914,12 +1026,16 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         }
         audioFeedback.sync(false, 0);
         fitStability.reset();
+        const matchingCalibration = syncCalibrationForSource(updated.deviceSource);
         simulationEngine.resetSession();
         lastAutosavedDuration = -1;
-        const isBluetooth = updated.deviceSource === 'bluetooth';
-        const clearedBluetoothFeedback: BiofeedbackFeedbackState = {
+        const isNonSimulator = updated.deviceSource !== 'simulator';
+        const clearedLiveFeedback: BiofeedbackFeedbackState = {
           currentMetric: 0,
           smoothedMetric: 0,
+          effectiveThreshold: updated.threshold,
+          effectiveUpperThreshold: updated.corridorEnabled ? updated.upperThreshold : 100,
+          corridorActive: updated.corridorEnabled,
           deficit: 0,
           overlayOpacity: 0,
           blurRadius: 0,
@@ -928,9 +1044,9 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
           isContactOk: false,
           isArtifactFrozen: false,
         };
-        const switchVisuals = isBluetooth
+        const switchVisuals = isNonSimulator
           ? updateStabilizedOverlayVisuals(
-              clearedBluetoothFeedback,
+              clearedLiveFeedback,
               updated,
               currentState.deviceStatus,
               true
@@ -939,21 +1055,23 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         set({
           settings: updated,
           feedbackStyle: updated.feedbackStyle ?? 'dimming',
+          activeCalibration: matchingCalibration,
+          calibrationResult: matchingCalibration,
           fitHoldMs: 0,
           fitVerified: false,
           lastFitResistance: null,
           sessionId: newSessionId(),
           sessionStartedAt: new Date().toISOString(),
           sessionStats: simulationEngine.getSessionStats(),
-          focusTimeline: isBluetooth ? [] : generateInitialTimeline(updated.threshold),
+          focusTimeline: [],
           isSessionEnded: false,
           isGentleAlertDismissed: false,
           thresholdBlurActive: switchVisuals.thresholdBlurActive,
           overlayVisuals: switchVisuals,
-          ...(isBluetooth
+          ...(isNonSimulator
             ? {
                 telemetry: null,
-                feedbackState: clearedBluetoothFeedback,
+                feedbackState: clearedLiveFeedback,
               }
             : {}),
         });
@@ -1145,6 +1263,10 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
 
     startEegDump: async (sessionTag) => {
       const { settings, deviceStatus } = get();
+      if (settings.deviceSource === 'external') {
+        showNotice('info', 'Запись сырого 250 Гц ЭЭГ-дампа недоступна в режиме внешнего UDP/WS моста.');
+        return;
+      }
       if (settings.deviceSource === 'bluetooth' && !deviceStatus.connected) {
         showNotice('info', 'Сначала подключите BrainBit BLE во вкладке BrainBit & Simulator.');
         return;
@@ -1212,7 +1334,13 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
           simulationEngine.updateSettings({ deviceSource: 'bluetooth' });
           const updated = simulationEngine.getSettings();
           savePersistedSettings(updated);
-          set({ settings: updated });
+          const matchingCal = syncCalibrationForSource('bluetooth');
+          set({
+            settings: updated,
+            activeCalibration: matchingCal,
+            calibrationResult: matchingCal,
+            focusTimeline: [],
+          });
         }
         fitStability.reset();
         set({ deviceStatus: status, fitHoldMs: 0, fitVerified: false, lastFitResistance: null });
@@ -1253,7 +1381,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
 
     startFitCheck: async () => {
       const { settings, deviceStatus } = get();
-      if (settings.deviceSource === 'simulator') {
+      if (settings.deviceSource !== 'bluetooth') {
         fitStability.reset();
         set({ fitHoldMs: 0, fitVerified: false });
         return;
@@ -1402,7 +1530,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         sessionId: newSessionId(),
         sessionStartedAt: new Date().toISOString(),
         sessionStats: simulationEngine.getSessionStats(),
-        ...(get().settings.deviceSource === 'bluetooth' ? { focusTimeline: [] } : {}),
+        focusTimeline: [],
         thresholdBlurActive: false,
         overlayVisuals: latestOverlayVisuals,
       });
@@ -1495,6 +1623,10 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     startCalibration: (durationOverride) => {
       const state = get();
       if (state.isCalibrating) return;
+      if (state.settings.deviceSource === 'external') {
+        showNotice('info', 'Калибровка ЭЭГ не требуется для внешнего UDP/WS моста.');
+        return;
+      }
       if (state.settings.deviceSource === 'bluetooth' && !state.deviceStatus.connected) {
         return;
       }
@@ -1586,16 +1718,56 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     },
 
     applyCalibration: () => {
-      const { calibrationResult, updateSettings } = get();
+      const { calibrationResult, settings, updateSettings } = get();
       if (
         calibrationResult &&
         (calibrationResult.sampleCount ?? 0) >= 20 &&
         calibrationResult.confidence > 0
       ) {
-        simulationEngine.setPersonalCalibration(calibrationResult);
-        savePersistedCalibration(calibrationResult);
-        updateSettings({ threshold: calibrationResult.recommendedThreshold });
-        set({ activeCalibration: calibrationResult });
+        const applied: CalibrationResult = {
+          ...calibrationResult,
+          deviceSource: settings.deviceSource,
+        };
+        simulationEngine.setPersonalCalibration(applied);
+        simulationEngine.setPersonalIafHz(applied.iafHz ?? null);
+        savePersistedCalibration(settings.deviceSource, applied);
+        updateSettings({ threshold: applied.recommendedThreshold });
+        set({ activeCalibration: applied, calibrationResult: applied });
+      }
+    },
+
+    resetCalibration: () => {
+      const source = get().settings.deviceSource;
+      clearPersistedCalibration(source);
+      simulationEngine.setPersonalCalibration(null);
+      simulationEngine.setPersonalIafHz(null);
+      set({
+        activeCalibration: null,
+        calibrationResult: null,
+      });
+      publishOverlay();
+    },
+
+    networkBridgeStatus: { ...DEFAULT_NETWORK_BRIDGE_STATUS },
+
+    refreshNetworkBridgeStatus: async () => {
+      try {
+        const status = await tauriBridge.getNetworkBridgeStatus();
+        set({ networkBridgeStatus: status });
+      } catch (err) {
+        showNotice('error', `Не удалось получить статус сетевого моста: ${errorText(err)}`);
+      }
+    },
+
+    setNetworkBridgeConfig: async (config) => {
+      try {
+        const status = await tauriBridge.setNetworkBridgeConfig(config);
+        set({ networkBridgeStatus: status });
+        if (status.lastError) {
+          showNotice('error', `Сетевой мост: ${status.lastError}`);
+        }
+      } catch (err) {
+        showNotice('error', `Ошибка настройки сетевого моста: ${errorText(err)}`);
       }
     },
 

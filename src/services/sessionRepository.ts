@@ -23,6 +23,19 @@ export interface SessionRepository {
   clear(): Promise<void>;
 }
 
+function isTimelinePoint(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const p = value as Record<string, unknown>;
+  return (
+    typeof p.time === 'string' &&
+    typeof p.timestamp === 'number' &&
+    Number.isFinite(p.timestamp) &&
+    typeof p.focus === 'number' &&
+    Number.isFinite(p.focus) &&
+    typeof p.isDip === 'boolean'
+  );
+}
+
 function isSessionRecord(value: unknown): value is SessionRecord {
   if (typeof value !== 'object' || value === null) return false;
   const r = value as Record<string, unknown>;
@@ -31,8 +44,11 @@ function isSessionRecord(value: unknown): value is SessionRecord {
     typeof r.startedAt === 'string' &&
     typeof r.endedAt === 'string' &&
     (r.mode === 'concentration' || r.mode === 'relaxation') &&
-    (r.deviceSource === 'simulator' || r.deviceSource === 'bluetooth') &&
-    typeof r.durationSeconds === 'number'
+    (r.deviceSource === 'simulator' ||
+      r.deviceSource === 'bluetooth' ||
+      r.deviceSource === 'external') &&
+    typeof r.durationSeconds === 'number' &&
+    (r.timeline === undefined || (Array.isArray(r.timeline) && r.timeline.every(isTimelinePoint)))
   );
 }
 

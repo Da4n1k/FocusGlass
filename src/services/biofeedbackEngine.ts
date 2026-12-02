@@ -4,8 +4,11 @@ import type {
   BiofeedbackFeedbackState,
   SessionStatistics,
   CalibrationResult,
+  ExternalBridgeFrame,
+  SpectrumBin,
 } from './eegTypes';
 import { areAllElectrodesUsable, isTelemetryUsable } from './signalQuality';
+import { EEGSignalProcessor } from './eegSignalProcessor';
 
 export interface PersonalScore {
   /** Signed deviation from the personal norm, clamped to -100…+100. */
@@ -31,6 +34,44 @@ import { DEFAULT_SETTINGS, sanitizeSettings } from './settingsSchema';
 
 export { DEFAULT_SETTINGS };
 
+function computeTargetDeficit(
+  metric: number,
+  lower: number,
+  upper: number,
+  corridorActive: boolean,
+  invert: boolean
+): number {
+  if (!corridorActive) {
+    if (invert) {
+      return metric > lower ? (metric - lower) / Math.max(1, 100 - lower) : 0;
+    }
+    return metric < lower ? (lower - metric) / Math.max(1, lower) : 0;
+  }
+
+  const lo = Math.max(0, Math.min(100, lower));
+  const hi = Math.max(lo, Math.min(100, upper));
+
+  if (!invert) {
+    const deficitBelow = metric < lo ? (lo - metric) / Math.max(1, lo) : 0;
+    const excessAbove = metric > hi ? (metric - hi) / Math.max(1, 100 - hi) : 0;
+    return Math.max(deficitBelow, excessAbove);
+  }
+
+  // Inverted corridor: penalize staying INSIDE [lo..hi], stay clear OUTSIDE.
+  if (hi >= 100 && lo > 0) {
+    return metric > lo ? (metric - lo) / Math.max(1, 100 - lo) : 0;
+  }
+  if (lo <= 0 && hi < 100) {
+    return metric < hi ? (hi - metric) / Math.max(1, hi) : 0;
+  }
+  if (metric > lo && metric < hi) {
+    const halfWidth = Math.max(1, (hi - lo) / 2);
+    const distFromEdge = Math.min(metric - lo, hi - metric);
+    return Math.max(0, Math.min(1, distFromEdge / halfWidth));
+  }
+  return 0;
+}
+
 export class BiofeedbackEngine {
   private settings: FocusGlassSettings;
   private sampleRateHz: number;
@@ -40,6 +81,7 @@ export class BiofeedbackEngine {
   private sessionStats: SessionStatistics;
   private isCurrentlyDimmed: boolean = false;
   private personalCalibration: CalibrationResult | null = null;
+  private lastExternalTimestampMs: number | null = null;
 
   constructor(customSettings?: Partial<FocusGlassSettings>, sampleRateHz: number = 250) {
     this.sampleRateHz = Math.max(1, sampleRateHz);
@@ -50,10 +92,13 @@ export class BiofeedbackEngine {
   }
 
   private createInitialState(): BiofeedbackFeedbackState {
+    const corridorActive = Boolean(this.settings.corridorEnabled);
     return {
       currentMetric: 100,
       smoothedMetric: 100,
       effectiveThreshold: this.settings.threshold,
+      effectiveUpperThreshold: corridorActive ? this.settings.upperThreshold : 100,
+      corridorActive,
       personalDeviation: 0,
       deficit: 0,
       overlayOpacity: 0,
@@ -87,9 +132,12 @@ export class BiofeedbackEngine {
       ? { ...calibration }
       : null;
     this.metricBuffer = [];
+    const { lower, upper, corridorActive } = this.getEffectiveBounds();
     this.lastState = {
       ...this.lastState,
-      effectiveThreshold: this.getEffectiveThreshold(),
+      effectiveThreshold: lower,
+      effectiveUpperThreshold: upper,
+      corridorActive,
       personalDeviation: 0,
     };
   }
@@ -98,33 +146,67 @@ export class BiofeedbackEngine {
     return this.personalCalibration ? { ...this.personalCalibration } : null;
   }
 
-  private getEffectiveThreshold(): number {
+  private isManualOverrideActive(): boolean {
+    return this.settings.deviceSource === 'simulator' && this.settings.manualControlEnabled;
+  }
+
+  private getEffectiveBounds(): {
+    lower: number;
+    upper: number;
+    corridorActive: boolean;
+  } {
+    const corridorActive = Boolean(this.settings.corridorEnabled);
+    if (this.isManualOverrideActive() || !this.personalCalibration) {
+      return {
+        lower: this.settings.threshold,
+        upper: corridorActive ? this.settings.upperThreshold : 100,
+        corridorActive,
+      };
+    }
     const calibration = this.personalCalibration;
-    if (!calibration) return this.settings.threshold;
     const baseline = this.settings.mode === 'concentration'
       ? calibration.baselineFocus
       : calibration.baselineRelaxation;
     const variability = this.settings.mode === 'concentration'
       ? calibration.variabilityFocus
       : calibration.variabilityRelaxation;
-    return mapMetricToPersonalScore(this.settings.threshold, baseline, variability).percentage;
+    const lower = mapMetricToPersonalScore(this.settings.threshold, baseline, variability).percentage;
+    const upper = !corridorActive
+      ? 100
+      : this.settings.upperThreshold >= 100
+        ? 100
+        : Math.max(
+            lower,
+            mapMetricToPersonalScore(this.settings.upperThreshold, baseline, variability).percentage
+          );
+    return { lower, upper, corridorActive };
   }
 
   public updateSettings(newSettings: Partial<FocusGlassSettings>): void {
     const prevMode = this.settings.mode;
     const prevSource = this.settings.deviceSource;
+    const prevManual = this.settings.manualControlEnabled;
     this.settings = sanitizeSettings(newSettings, this.settings);
 
     if (
       (newSettings.mode !== undefined && newSettings.mode !== prevMode) ||
-      (newSettings.deviceSource !== undefined && newSettings.deviceSource !== prevSource)
+      (newSettings.deviceSource !== undefined && newSettings.deviceSource !== prevSource) ||
+      (newSettings.manualControlEnabled !== undefined &&
+        newSettings.manualControlEnabled !== prevManual)
     ) {
-      // Clear smoothing window when switching target rhythm or switching Simulator <-> BLE
+      // Clear smoothing window when switching target rhythm, source, or manual override mode
       this.metricBuffer = [];
+      this.lastExternalTimestampMs = null;
     }
 
     this.recomputeBufferSize();
-    this.lastState = { ...this.lastState, effectiveThreshold: this.getEffectiveThreshold() };
+    const { lower, upper, corridorActive } = this.getEffectiveBounds();
+    this.lastState = {
+      ...this.lastState,
+      effectiveThreshold: lower,
+      effectiveUpperThreshold: upper,
+      corridorActive,
+    };
   }
 
   private recomputeBufferSize(): void {
@@ -137,6 +219,7 @@ export class BiofeedbackEngine {
   public clearSmoothingWindow(): void {
     this.metricBuffer = [];
     this.isCurrentlyDimmed = false;
+    this.lastExternalTimestampMs = null;
     this.lastState = {
       ...this.lastState,
       smoothedMetric: this.lastState.currentMetric,
@@ -158,87 +241,36 @@ export class BiofeedbackEngine {
   public resetSession(): void {
     this.metricBuffer = [];
     this.isCurrentlyDimmed = false;
+    this.lastExternalTimestampMs = null;
     this.lastState = this.createInitialState();
     this.sessionStats = this.createInitialStats();
   }
 
-  public processTelemetry(telemetry: EEGTelemetry): BiofeedbackFeedbackState {
-    const isContactOk = areAllElectrodesUsable(
-      telemetry.signalQuality,
-      telemetry.resistanceKOhm
+  private recordStatsAndBuildState(params: {
+    rawMetric: number;
+    smoothedMetric: number;
+    lower: number;
+    upper: number;
+    corridorActive: boolean;
+    invert: boolean;
+    personalDeviation: number;
+    dtSeconds: number;
+  }): BiofeedbackFeedbackState {
+    const rawDeficit = computeTargetDeficit(
+      params.smoothedMetric,
+      params.lower,
+      params.upper,
+      params.corridorActive,
+      params.invert
     );
+    const deficit = Math.max(0, Math.min(1, rawDeficit));
 
-    const metric = this.settings.mode === 'concentration'
-      ? telemetry.concentration : telemetry.relaxation;
-    const metricValid = Number.isFinite(metric) && metric >= 0 && metric <= 100;
-
-    // Invalid contact must win over artifact hold: never preserve dimming on a
-    // detached sensor, even if the same packet is also flagged as an artifact.
-    if (!isContactOk || !metricValid) {
-      this.suspendFeedback();
-      return this.lastState;
-    }
-
-    if (telemetry.isArtifact) {
-      this.sessionStats.artifactCount++;
-      if (this.settings.artifactFilterEnabled !== false) {
-        this.lastState = {
-          ...this.lastState,
-          isArtifactFrozen: true,
-          isContactOk,
-        };
-        return this.lastState;
-      }
-    }
-
-    const sourceMetric =
-      this.settings.mode === 'concentration' ? telemetry.concentration : telemetry.relaxation;
-    const sourceThreshold = this.settings.threshold;
-    const calibration = this.personalCalibration;
-    const baseline = calibration
-      ? this.settings.mode === 'concentration'
-        ? calibration.baselineFocus
-        : calibration.baselineRelaxation
-      : null;
-    const variability = calibration
-      ? this.settings.mode === 'concentration'
-        ? calibration.variabilityFocus
-        : calibration.variabilityRelaxation
-      : 0;
-    const personalScore = baseline === null
-      ? null
-      : mapMetricToPersonalScore(sourceMetric, baseline, variability);
-    const rawMetric = personalScore?.percentage ?? sourceMetric;
-    const activeThreshold = baseline === null
-      ? sourceThreshold
-      : mapMetricToPersonalScore(sourceThreshold, baseline, variability).percentage;
-
-    this.metricBuffer.push(rawMetric);
-    if (this.metricBuffer.length > this.maxBufferSize) {
-      this.metricBuffer.shift();
-    }
-
-    const sum = this.metricBuffer.reduce((acc, v) => acc + v, 0);
-    const smoothedMetric = sum / this.metricBuffer.length;
-
-    let deficit = 0;
     let overlayOpacity = 0;
     let blurRadius = 0;
     let audioVolume = 0;
     let isDimmingActive = false;
 
-    if (this.settings.invertReaction) {
-      // Inverted: the screen darkens as the metric climbs above the active threshold.
-      if (smoothedMetric > activeThreshold) {
-        deficit = (smoothedMetric - activeThreshold) / Math.max(1, 100 - activeThreshold);
-      }
-    } else if (smoothedMetric < activeThreshold) {
-      deficit = (activeThreshold - smoothedMetric) / Math.max(1, activeThreshold);
-    }
-
     if (deficit > 0) {
-      deficit = Math.max(0, Math.min(1, deficit));
-
       overlayOpacity = deficit * this.settings.dimmingMaxOpacity;
       blurRadius = deficit * this.settings.blurRadius;
       isDimmingActive = overlayOpacity > 0.01;
@@ -248,7 +280,7 @@ export class BiofeedbackEngine {
       }
     }
 
-    const dtSeconds = 1 / this.sampleRateHz;
+    const dtSeconds = Math.max(1 / 1000, params.dtSeconds);
     this.sessionStats.durationSeconds += dtSeconds;
 
     if (isDimmingActive) {
@@ -262,7 +294,7 @@ export class BiofeedbackEngine {
       this.isCurrentlyDimmed = false;
     }
 
-    const clampedMetric = Math.max(0, Math.min(100, rawMetric));
+    const clampedMetric = Math.max(0, Math.min(100, params.rawMetric));
     this.sessionStats.minFocusScore = Math.min(this.sessionStats.minFocusScore, clampedMetric);
     this.sessionStats.maxFocusScore = Math.max(this.sessionStats.maxFocusScore, clampedMetric);
 
@@ -274,10 +306,12 @@ export class BiofeedbackEngine {
         : clampedMetric;
 
     this.lastState = {
-      currentMetric: rawMetric,
-      smoothedMetric: Number(smoothedMetric.toFixed(2)),
-      effectiveThreshold: Number(activeThreshold.toFixed(2)),
-      ...(personalScore ? { personalDeviation: personalScore.deviation } : { personalDeviation: 0 }),
+      currentMetric: Number(params.rawMetric.toFixed(2)),
+      smoothedMetric: Number(params.smoothedMetric.toFixed(2)),
+      effectiveThreshold: Number(params.lower.toFixed(2)),
+      effectiveUpperThreshold: Number(params.upper.toFixed(2)),
+      corridorActive: params.corridorActive,
+      personalDeviation: params.personalDeviation,
       deficit: Number(deficit.toFixed(4)),
       overlayOpacity: Number(overlayOpacity.toFixed(4)),
       blurRadius: Number(blurRadius.toFixed(2)),
@@ -288,6 +322,134 @@ export class BiofeedbackEngine {
     };
 
     return this.lastState;
+  }
+
+  /**
+   * Processes an external UDP/WebSocket biofeedback frame ([lowerBound, upperBound, currentValue])
+   * directly through the corridor and overlay opacity pipeline.
+   */
+  public processExternalFrame(frame: ExternalBridgeFrame): BiofeedbackFeedbackState {
+    if (
+      !Number.isFinite(frame.lowerBound) ||
+      !Number.isFinite(frame.upperBound) ||
+      !Number.isFinite(frame.currentValue)
+    ) {
+      this.suspendFeedback();
+      return this.lastState;
+    }
+
+    const clampedA = Math.max(0, Math.min(100, frame.lowerBound));
+    const clampedB = Math.max(0, Math.min(100, frame.upperBound));
+    const lower = Math.min(clampedA, clampedB);
+    const upper = Math.max(clampedA, clampedB);
+    const currentValue = Math.max(0, Math.min(100, frame.currentValue));
+    const invert = frame.invert !== undefined ? Boolean(frame.invert) : this.settings.invertReaction;
+    const corridorActive = upper < 100 || this.settings.corridorEnabled;
+
+    let dtSeconds = 0.1;
+    if (
+      Number.isFinite(frame.timestampMs) &&
+      this.lastExternalTimestampMs !== null &&
+      frame.timestampMs > this.lastExternalTimestampMs
+    ) {
+      dtSeconds = Math.max(0.004, Math.min(0.5, (frame.timestampMs - this.lastExternalTimestampMs) / 1000));
+    }
+    if (Number.isFinite(frame.timestampMs)) {
+      this.lastExternalTimestampMs = frame.timestampMs;
+    }
+
+    return this.recordStatsAndBuildState({
+      rawMetric: currentValue,
+      smoothedMetric: currentValue,
+      lower,
+      upper,
+      corridorActive,
+      invert,
+      personalDeviation: 0,
+      dtSeconds,
+    });
+  }
+
+  public processTelemetry(telemetry: EEGTelemetry): BiofeedbackFeedbackState {
+    const isContactOk = areAllElectrodesUsable(
+      telemetry.signalQuality,
+      telemetry.resistanceKOhm
+    );
+
+    const manualOverride = this.isManualOverrideActive();
+    const metric = manualOverride
+      ? this.settings.manualMetricValue
+      : this.settings.mode === 'concentration'
+        ? telemetry.concentration
+        : telemetry.relaxation;
+    const metricValid = Number.isFinite(metric) && metric >= 0 && metric <= 100;
+
+    // Invalid contact must win over artifact hold: never preserve dimming on a
+    // detached sensor, even if the same packet is also flagged as an artifact.
+    if (!isContactOk || !metricValid) {
+      this.suspendFeedback();
+      return this.lastState;
+    }
+
+    if (!manualOverride && telemetry.isArtifact) {
+      this.sessionStats.artifactCount++;
+      if (this.settings.artifactFilterEnabled !== false) {
+        this.lastState = {
+          ...this.lastState,
+          isArtifactFrozen: true,
+          isContactOk,
+        };
+        return this.lastState;
+      }
+    }
+
+    const { lower: activeThreshold, upper: activeUpperThreshold, corridorActive } =
+      this.getEffectiveBounds();
+
+    let rawMetric: number;
+    let personalDeviation = 0;
+
+    if (manualOverride) {
+      rawMetric = Math.max(0, Math.min(100, this.settings.manualMetricValue));
+    } else {
+      const sourceMetric =
+        this.settings.mode === 'concentration' ? telemetry.concentration : telemetry.relaxation;
+      const calibration = this.personalCalibration;
+      const baseline = calibration
+        ? this.settings.mode === 'concentration'
+          ? calibration.baselineFocus
+          : calibration.baselineRelaxation
+        : null;
+      const variability = calibration
+        ? this.settings.mode === 'concentration'
+          ? calibration.variabilityFocus
+          : calibration.variabilityRelaxation
+        : 0;
+      const personalScore = baseline === null
+        ? null
+        : mapMetricToPersonalScore(sourceMetric, baseline, variability);
+      rawMetric = personalScore?.percentage ?? sourceMetric;
+      personalDeviation = personalScore?.deviation ?? 0;
+    }
+
+    this.metricBuffer.push(rawMetric);
+    if (this.metricBuffer.length > this.maxBufferSize) {
+      this.metricBuffer.shift();
+    }
+
+    const sum = this.metricBuffer.reduce((acc, v) => acc + v, 0);
+    const smoothedMetric = sum / this.metricBuffer.length;
+
+    return this.recordStatsAndBuildState({
+      rawMetric,
+      smoothedMetric,
+      lower: activeThreshold,
+      upper: activeUpperThreshold,
+      corridorActive,
+      invert: this.settings.invertReaction,
+      personalDeviation,
+      dtSeconds: 1 / this.sampleRateHz,
+    });
   }
 
   public getLastState(): Readonly<BiofeedbackFeedbackState> {
@@ -371,6 +533,7 @@ export class BiofeedbackEngine {
     const coverage = Math.min(1, validSampleRatio);
     const stability = Math.max(0.35, 1 - selected.variability / 50);
     const confidence = Math.max(0, Math.min(1, coverage * stability));
+    const iafHz = BiofeedbackEngine.estimateCalibrationIaf(validFrames);
 
     return {
       baselineFocus: Number(focus.baseline.toFixed(2)),
@@ -383,7 +546,48 @@ export class BiofeedbackEngine {
       validSampleRatio: Number(validSampleRatio.toFixed(3)),
       mode,
       sampleCount: validFrames.length,
+      ...(iafHz !== null ? { iafHz } : {}),
     };
+  }
+
+  private static estimateCalibrationIaf(validFrames: EEGTelemetry[]): number | null {
+    const binSums = new Map<number, number>();
+    let binFrameCount = 0;
+
+    for (const frame of validFrames) {
+      if (frame.spectrumBins && frame.spectrumBins.length >= 10) {
+        for (const bin of frame.spectrumBins) {
+          if (Number.isFinite(bin.freqHz) && Number.isFinite(bin.powerUv2)) {
+            binSums.set(bin.freqHz, (binSums.get(bin.freqHz) ?? 0) + bin.powerUv2);
+          }
+        }
+        binFrameCount++;
+      }
+    }
+
+    // Fallback: compute spectrum bins directly from 250 Hz rawChannels if frames didn't carry bins
+    if (binFrameCount === 0 && validFrames.length >= 125) {
+      const dsp = new EEGSignalProcessor(250, { updateRateHz: 25 });
+      for (let i = 0; i < validFrames.length; i++) {
+        const frame = validFrames[i];
+        const snap = dsp.processSample(frame.rawChannels, frame.signalQuality);
+        if (i >= 125 && !snap.bothSidesArtifacted && snap.spectrumBins.length >= 10) {
+          for (const bin of snap.spectrumBins) {
+            binSums.set(bin.freqHz, (binSums.get(bin.freqHz) ?? 0) + bin.powerUv2);
+          }
+          binFrameCount++;
+        }
+      }
+    }
+
+    if (binFrameCount === 0) return null;
+
+    const avgBins: SpectrumBin[] = [];
+    for (const [freqHz, totalPower] of binSums.entries()) {
+      avgBins.push({ freqHz, powerUv2: totalPower / binFrameCount });
+    }
+    avgBins.sort((a, b) => a.freqHz - b.freqHz);
+    return EEGSignalProcessor.estimateIafFromBins(avgBins);
   }
 
 }

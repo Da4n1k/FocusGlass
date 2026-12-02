@@ -9,12 +9,17 @@ import type {
   RawBrainBitPacket,
   CalibrationResult,
   BrainBitResistUpdate,
+  ExternalBridgeFrame,
+  SpectrumBin,
 } from './eegTypes';
 import { BiofeedbackEngine, DEFAULT_SETTINGS } from './biofeedbackEngine';
 import { EEGSignalProcessor } from './eegSignalProcessor';
 
 /** Software timeout, not a physiological or manufacturer limit. */
 export const LIVE_SIGNAL_TIMEOUT_MS = 1500;
+
+/** Fail-open timeout for external UDP/WebSocket biofeedback frames (ms). */
+export const EXTERNAL_BRIDGE_TIMEOUT_MS = 2000;
 
 const monotonicNow = (): number =>
   typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -38,6 +43,7 @@ export class SimulationEngine {
 
   private phaseAlpha: number = 0;
   private phaseBeta: number = 0;
+  private phaseHighBeta: number = 0;
   private phaseTheta: number = 0;
   private phaseMains50Hz: number = 0;
   private currentTimestamp: number = Date.now();
@@ -60,6 +66,8 @@ export class SimulationEngine {
 
   private lastLiveArrivalMs: number | null = null;
   private liveSignalExpired = false;
+  private lastExternalArrivalMs: number | null = null;
+  private externalSignalExpired = false;
 
   constructor(private readonly nowMs: () => number = monotonicNow) {
     this.setupKeyboardShortcuts();
@@ -130,6 +138,7 @@ export class SimulationEngine {
       lastTickAt = now;
 
       this.checkLiveSignal();
+      this.checkExternalBridgeSignal();
 
       if (this.isPaused || this.settings.deviceSource !== 'simulator') {
         sampleDebt = 0;
@@ -197,7 +206,16 @@ export class SimulationEngine {
       enriched = {
         ...telemetry,
         spectrum: snap.spectrum,
+        bandPowers: snap.spectrum,
+        ...(snap.spectrumBins.length > 0 ? { spectrumBins: snap.spectrumBins } : {}),
+        ...(snap.iafHz !== undefined ? { iafHz: snap.iafHz } : {}),
+        emgHighBetaRatio: snap.emgHighBetaRatio,
         isArtifact: telemetry.isArtifact || snap.bothSidesArtifacted,
+      };
+    } else if (!telemetry.bandPowers) {
+      enriched = {
+        ...telemetry,
+        bandPowers: telemetry.spectrum,
       };
     }
 
@@ -257,6 +275,71 @@ export class SimulationEngine {
       this.notify(this.latestTelemetry, latestState, this.biofeedback.getSessionStats());
     }
     return latestState;
+  }
+
+  /**
+   * Entry point for external UDP/WebSocket biofeedback frames ([lowerBound, upperBound, currentValue]).
+   * Arms the 2000 ms fail-open watchdog while deviceSource === 'external'.
+   */
+  public ingestExternalFrame(frame: ExternalBridgeFrame): BiofeedbackFeedbackState {
+    if (this.settings.deviceSource === 'external') {
+      this.lastExternalArrivalMs = this.nowMs();
+      this.externalSignalExpired = false;
+    }
+
+    const state = this.biofeedback.processExternalFrame(frame);
+    const metric = state.currentMetric;
+    const timestamp =
+      Number.isFinite(frame.timestampMs) && frame.timestampMs > 0 ? frame.timestampMs : Date.now();
+    const telemetry: EEGTelemetry = {
+      timestamp,
+      rawChannels: { t3: 0, t4: 0, o1: 0, o2: 0 },
+      concentration: this.settings.mode === 'concentration' ? metric : 50,
+      relaxation: this.settings.mode === 'relaxation' ? metric : 50,
+      signalQuality: {
+        t3: state.isContactOk,
+        t4: state.isContactOk,
+        o1: state.isContactOk,
+        o2: state.isContactOk,
+      },
+      isArtifact: false,
+    };
+
+    this.latestTelemetry = telemetry;
+    this.notify(telemetry, state, this.biofeedback.getSessionStats());
+    return state;
+  }
+
+  /**
+   * Fail-open watchdog for external UDP/WS frames (2000 ms silent timeout).
+   * Public so tests can verify the exact timeout boundary with an injected clock.
+   */
+  public checkExternalBridgeSignal(): boolean {
+    if (
+      this.settings.deviceSource !== 'external' ||
+      this.lastExternalArrivalMs === null ||
+      this.externalSignalExpired ||
+      this.nowMs() - this.lastExternalArrivalMs < EXTERNAL_BRIDGE_TIMEOUT_MS
+    ) {
+      return false;
+    }
+
+    this.externalSignalExpired = true;
+    this.biofeedback.suspendFeedback();
+    const telemetry: EEGTelemetry = {
+      ...(this.latestTelemetry ?? {
+        timestamp: Date.now(),
+        rawChannels: { t3: 0, t4: 0, o1: 0, o2: 0 },
+        concentration: 0,
+        relaxation: 0,
+      }),
+      signalQuality: { t3: false, t4: false, o1: false, o2: false },
+      resistanceKOhm: { t3: null, t4: null, o1: null, o2: null },
+      isArtifact: false,
+    };
+    this.latestTelemetry = telemetry;
+    this.notify(telemetry, this.biofeedback.getLastState(), this.biofeedback.getSessionStats());
+    return true;
   }
 
   private markLiveArrival(): void {
@@ -368,11 +451,19 @@ export class SimulationEngine {
     if (prevSource !== this.settings.deviceSource) {
       this.lastLiveArrivalMs = null;
       this.liveSignalExpired = false;
+      this.lastExternalArrivalMs = null;
+      this.externalSignalExpired = false;
       this.signalProcessor.reset();
     }
 
-    if (prevSource !== this.settings.deviceSource && this.settings.deviceSource === 'bluetooth') {
+    if (
+      prevSource !== this.settings.deviceSource &&
+      (this.settings.deviceSource === 'bluetooth' || this.settings.deviceSource === 'external')
+    ) {
       this.rawBatchBuffer = [];
+      if (this.settings.deviceSource === 'external') {
+        this.biofeedback.suspendFeedback();
+      }
       if (this.latestTelemetry) {
         const safeState: BiofeedbackFeedbackState = {
           ...this.biofeedback.getLastState(),
@@ -457,6 +548,18 @@ export class SimulationEngine {
     this.biofeedback.setPersonalCalibration(calibration);
   }
 
+  public setPersonalIafHz(iafHz: number | null): void {
+    this.signalProcessor.setPersonalIafHz(iafHz);
+  }
+
+  public getPersonalIafHz(): number | null {
+    return this.signalProcessor.getPersonalIafHz();
+  }
+
+  public getLatestSpectrumBins(): SpectrumBin[] {
+    return this.signalProcessor.getLatestSpectrumBins();
+  }
+
   public setRecordingPlaybackActive(active: boolean): void {
     this.recordingPlaybackActive = active;
     this.lastLiveArrivalMs = null;
@@ -488,7 +591,8 @@ export class SimulationEngine {
     this.currentTimestamp += Math.round(dt * 1000);
 
     this.phaseAlpha += 2 * Math.PI * 10.0 * dt;
-    this.phaseBeta += 2 * Math.PI * 21.0 * dt;
+    this.phaseBeta += 2 * Math.PI * 18.0 * dt;
+    this.phaseHighBeta += 2 * Math.PI * 26.0 * dt;
     this.phaseTheta += 2 * Math.PI * 6.0 * dt;
     this.phaseMains50Hz += 2 * Math.PI * 50.0 * dt;
 
@@ -538,16 +642,27 @@ export class SimulationEngine {
 
     const noise =
       Math.sin(this.phaseTheta * 2.8) * 2.5 + Math.cos(this.phaseBeta * 0.4) * 1.5;
-    const finalConcentration = Math.max(0, Math.min(100, targetConcentration + noise));
-    const finalRelaxation = Math.max(0, Math.min(100, targetRelaxation - noise));
+    let finalConcentration = Math.max(0, Math.min(100, targetConcentration + noise));
+    let finalRelaxation = Math.max(0, Math.min(100, targetRelaxation - noise));
+    if (this.settings.manualControlEnabled) {
+      const manualVal = Math.max(0, Math.min(100, this.settings.manualMetricValue));
+      if (this.settings.mode === 'concentration') {
+        finalConcentration = manualVal;
+      } else {
+        finalRelaxation = manualVal;
+      }
+    }
 
-    // Temporal leads carry stronger Beta; Occipital leads carry stronger posterior Alpha
+    const highBetaAmp = 3.0;
+    // Temporal leads carry stronger Beta + subtle tonic High-Beta EMG; Occipital leads carry posterior Alpha
     let t3 =
       Math.sin(this.phaseBeta) * betaAmp +
+      Math.sin(this.phaseHighBeta) * highBetaAmp +
       Math.cos(this.phaseAlpha) * (alphaAmp * 0.4) +
       Math.sin(this.phaseTheta) * (thetaAmp * 0.5);
     let t4 =
       Math.sin(this.phaseBeta + 0.35) * betaAmp +
+      Math.sin(this.phaseHighBeta + 0.4) * highBetaAmp +
       Math.cos(this.phaseAlpha + 0.35) * (alphaAmp * 0.4) +
       Math.sin(this.phaseTheta + 0.2) * (thetaAmp * 0.5);
     let o1 =
@@ -598,6 +713,10 @@ export class SimulationEngine {
       signalQuality: qualitySnapshot,
       resistanceKOhm: this.computeDryResistance(),
       spectrum: dsp.spectrum,
+      bandPowers: dsp.spectrum,
+      ...(dsp.spectrumBins.length > 0 ? { spectrumBins: dsp.spectrumBins } : {}),
+      ...(dsp.iafHz !== undefined ? { iafHz: dsp.iafHz } : {}),
+      emgHighBetaRatio: dsp.emgHighBetaRatio,
       isArtifact,
     };
   }

@@ -10,7 +10,6 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useFocusStore } from '../../stores/useFocusStore';
-import { DEFAULT_SETTINGS } from '../../services/biofeedbackEngine';
 import { tauriBridge } from '../../services/tauriBridge';
 import {
   DENSE_BLUR_MIN_PX,
@@ -189,6 +188,7 @@ export const SettingsScreen: React.FC = () => {
   const {
     settings,
     updateSettings,
+    resetSettings,
     settingsSubTab,
     setSettingsSubTab,
     isClickThrough,
@@ -294,7 +294,7 @@ export const SettingsScreen: React.FC = () => {
   };
 
   const handleReset = () => {
-    updateSettings({ ...DEFAULT_SETTINGS });
+    resetSettings();
     void setClickThrough(false);
   };
 
@@ -370,7 +370,12 @@ export const SettingsScreen: React.FC = () => {
   const sensitivityLabel =
     sensitivityVal % 1 === 0 ? `${sensitivityVal.toFixed(0)} сек` : `${sensitivityVal.toFixed(1)} сек`;
   const thresholdVal = Math.max(10, Math.min(95, Math.round(settings.threshold)));
-  const glassOpacityPct = Math.round(settings.glassOpacity * 100);
+  const corridorEnabled = Boolean(settings.corridorEnabled);
+  const upperMin = Math.min(100, thresholdVal + 5);
+  const upperThresholdVal = Math.max(
+    upperMin,
+    Math.min(100, Math.round(settings.upperThreshold ?? 100))
+  );
   const blurRadiusVal = Math.max(0, Math.min(32, Math.round(settings.blurRadius)));
   const audioVolumePct = Math.max(0, Math.min(100, Math.round(settings.audioVolume * 100)));
   const artifactFilterEnabled = settings.artifactFilterEnabled ?? true;
@@ -544,7 +549,7 @@ export const SettingsScreen: React.FC = () => {
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="font-mono text-[12px] text-[#EEF1F8] font-semibold truncate">
-                                {win.exe || 'window'}
+                                {win.exe || 'окно'}
                               </span>
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-[#A3ACC2] shrink-0">
                                 {win.isBrowser ? 'вкладка' : 'приложение'}
@@ -677,7 +682,7 @@ export const SettingsScreen: React.FC = () => {
                               : 'text-[#34D399] font-medium'
                           }
                         >
-                          {foregroundWindow.exe || 'unknown'} —{' '}
+                          {foregroundWindow.exe || 'неизвестно'} —{' '}
                           {foregroundWindow.isDistractor
                             ? `отвлекатель («${foregroundWindow.matchedPattern ?? ''}»)`
                             : 'рабочее (чёткое)'}
@@ -862,16 +867,18 @@ export const SettingsScreen: React.FC = () => {
               <div className="min-h-[68px] py-3.5 flex items-center justify-between gap-6">
                 <div className="min-w-0">
                   <div className="text-[15px] font-semibold text-[#EEF1F8]">
-                    Клики проходят сквозь затемнение
+                    Клики проходят сквозь плавающий HUD
                   </div>
                   <div className="text-[13px] text-[#A3ACC2] mt-0.5">
-                    можно продолжать работать, не снимая подсказку
+                    на Windows оверлей затемнения всегда пропускает клики, а этот переключатель
+                    управляет кликабельностью самого HUD-виджета; возврат по{' '}
+                    <span className="font-mono text-[#C9D1E3]">Ctrl+Shift+G</span>
                   </div>
                 </div>
                 <FigmaToggle
                   checked={isClickThrough}
                   onChange={() => void setClickThrough(!isClickThrough)}
-                  ariaLabel="Клики проходят сквозь затемнение"
+                  ariaLabel="Клики проходят сквозь плавающий HUD"
                 />
               </div>
 
@@ -938,16 +945,20 @@ export const SettingsScreen: React.FC = () => {
               <div className="min-h-[68px] py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 sm:gap-6">
                 <div className="min-w-0">
                   <div className="text-[15px] font-semibold text-[#EEF1F8]">
-                    {activeCalibration
-                      ? 'Базовый порог (исходная шкала индекса)'
-                      : 'Базовый порог концентрации'}
+                    {corridorEnabled
+                      ? 'Нижняя граница коридора'
+                      : activeCalibration
+                        ? 'Базовый порог (исходная шкала индекса)'
+                        : 'Базовый порог концентрации'}
                   </div>
                   <div className="text-[13px] text-[#A3ACC2] mt-0.5">
-                    {activeCalibration
-                      ? 'персональная калибровка переводит этот порог в вашу норму 0–100%'
-                      : settings.invertReaction
-                        ? 'выше этого значения включается визуальная обратная связь'
-                        : 'ниже этого значения включается визуальная обратная связь'}
+                    {corridorEnabled
+                      ? `целевой диапазон: [${thresholdVal}% — ${upperThresholdVal}%]`
+                      : activeCalibration
+                        ? 'персональная калибровка переводит этот порог в вашу норму 0–100%'
+                        : settings.invertReaction
+                          ? 'выше этого значения включается визуальная обратная связь'
+                          : 'ниже этого значения включается визуальная обратная связь'}
                   </div>
                 </div>
                 <div className="flex items-center gap-4 shrink-0">
@@ -956,8 +967,18 @@ export const SettingsScreen: React.FC = () => {
                     min={10}
                     max={95}
                     value={thresholdVal}
-                    onChange={(e) => updateSettings({ threshold: Number(e.target.value) })}
-                    aria-label="Базовый порог концентрации"
+                    onChange={(e) => {
+                      const nextThreshold = Number(e.target.value);
+                      if (corridorEnabled && upperThresholdVal < nextThreshold + 5) {
+                        updateSettings({
+                          threshold: nextThreshold,
+                          upperThreshold: Math.min(100, nextThreshold + 5),
+                        });
+                      } else {
+                        updateSettings({ threshold: nextThreshold });
+                      }
+                    }}
+                    aria-label={corridorEnabled ? 'Нижняя граница коридора' : 'Базовый порог концентрации'}
                     className="figma-slider w-[200px]"
                     style={{ background: sliderBackground(thresholdVal, 10, 95) }}
                   />
@@ -967,14 +988,79 @@ export const SettingsScreen: React.FC = () => {
                 </div>
               </div>
 
+              {/* Two-Sided Target Corridor Toggle */}
+              <div className="min-h-[68px] py-3.5 flex items-center justify-between gap-6">
+                <div className="min-w-0">
+                  <div className="text-[15px] font-semibold text-[#EEF1F8]">
+                    Двусторонний целевой коридор [нижняя..верхняя]
+                  </div>
+                  <div className="text-[13px] text-[#A3ACC2] mt-0.5">
+                    удерживать показатель внутри заданного диапазона — обратная связь срабатывает
+                    при выходе ниже нижней или выше верхней границы
+                  </div>
+                </div>
+                <FigmaToggle
+                  checked={corridorEnabled}
+                  onChange={() => {
+                    const nextEnabled = !corridorEnabled;
+                    if (nextEnabled) {
+                      const nextUpper =
+                        (settings.upperThreshold ?? 100) >= 100 && thresholdVal <= 80
+                          ? Math.min(95, thresholdVal + 25)
+                          : Math.max(thresholdVal + 5, Math.min(100, settings.upperThreshold ?? 100));
+                      updateSettings({
+                        corridorEnabled: true,
+                        upperThreshold: nextUpper,
+                      });
+                    } else {
+                      updateSettings({ corridorEnabled: false });
+                    }
+                  }}
+                  ariaLabel="Двусторонний целевой коридор"
+                />
+              </div>
+
+              {/* Upper Corridor Threshold Slider */}
+              {corridorEnabled && (
+                <div className="min-h-[68px] py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 sm:gap-6">
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-semibold text-[#EEF1F8]">
+                      Верхняя граница коридора
+                    </div>
+                    <div className="text-[13px] text-[#A3ACC2] mt-0.5">
+                      выше этого уровня включается обратная связь (минимум {upperMin}%)
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-4 shrink-0">
+                    <input
+                      type="range"
+                      min={upperMin}
+                      max={100}
+                      value={upperThresholdVal}
+                      onChange={(e) =>
+                        updateSettings({ upperThreshold: Number(e.target.value) })
+                      }
+                      aria-label="Верхняя граница коридора"
+                      className="figma-slider w-[200px]"
+                      style={{ background: sliderBackground(upperThresholdVal, upperMin, 100) }}
+                    />
+                    <span className="text-[15px] font-bold text-[#34D399] tabular-nums w-14 text-right">
+                      {upperThresholdVal}%
+                    </span>
+                  </div>
+                </div>
+              )}
+
               {/* Invert Reaction Toggle */}
               <div className="min-h-[68px] py-3.5 flex items-center justify-between gap-6">
                 <div className="min-w-0">
                   <div className="text-[15px] font-semibold text-[#EEF1F8]">
-                    Инвертировать реакцию (Invert Reaction)
+                    Инвертировать реакцию
                   </div>
                   <div className="text-[13px] text-[#A3ACC2] mt-0.5">
-                    срабатывать при превышении порога вместо падения ниже него
+                    {corridorEnabled
+                      ? `срабатывать при нахождении внутри коридора [${thresholdVal}–${upperThresholdVal}%] вместо выхода за его пределы`
+                      : 'срабатывать при превышении порога вместо падения ниже него'}
                   </div>
                 </div>
                 <FigmaToggle
@@ -992,7 +1078,7 @@ export const SettingsScreen: React.FC = () => {
                     Фильтр артефактов (моргание и мимика)
                   </div>
                   <div className="text-[13px] text-[#A3ACC2] mt-0.5">
-                    замораживать адаптацию при мышечных импульсах EMG / EOG
+                    замораживать адаптацию при мышечных и глазодвигательных импульсах (ЭМГ / ЭОГ)
                   </div>
                 </div>
                 <FigmaToggle
@@ -1002,34 +1088,6 @@ export const SettingsScreen: React.FC = () => {
                   }
                   ariaLabel="Фильтр артефактов"
                 />
-              </div>
-
-              <div className="min-h-[68px] py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 sm:gap-6">
-                <div className="min-w-0">
-                  <div className="text-[15px] font-semibold text-[#EEF1F8]">
-                    Прозрачность стеклянных карточек
-                  </div>
-                  <div className="text-[13px] text-[#A3ACC2] mt-0.5">
-                    насыщенность эффекта Liquid Glass для плавающих панелей
-                  </div>
-                </div>
-                <div className="flex items-center gap-4 shrink-0">
-                  <input
-                    type="range"
-                    min={50}
-                    max={100}
-                    value={glassOpacityPct}
-                    onChange={(e) =>
-                      updateSettings({ glassOpacity: Number(e.target.value) / 100 })
-                    }
-                    aria-label="Прозрачность стеклянных карточек"
-                    className="figma-slider w-[200px]"
-                    style={{ background: sliderBackground(glassOpacityPct, 50, 100) }}
-                  />
-                  <span className="text-[15px] font-bold text-[#EEF1F8] tabular-nums w-14 text-right">
-                    {glassOpacityPct}%
-                  </span>
-                </div>
               </div>
             </div>
           </div>
@@ -1104,8 +1162,8 @@ export const SettingsScreen: React.FC = () => {
                 </div>
                 <span className="px-3 py-1 rounded-lg bg-[#0B0F1A] border border-white/[0.07] text-[13px] font-medium text-[#EEF1F8]">
                   {settings.mode === 'concentration'
-                    ? 'Focus (Beta 14–30 Гц)'
-                    : 'Calm (Alpha 8–13 Гц)'}
+                    ? 'Фокус (Low-β 13–21 Гц)'
+                    : 'Спокойствие (α 8–13 Гц)'}
                 </span>
               </div>
             </div>
@@ -1122,14 +1180,14 @@ export const SettingsScreen: React.FC = () => {
                 { key: 'Ctrl + Shift + F', label: 'Переключить режим окна / Мини-панель (HUD)' },
                 {
                   key: 'Ctrl + Shift + G',
-                  label: 'Аварийный выход из режима сквозного клика (Click-Through)',
+                  label: 'Аварийный выход из режима сквозного клика HUD',
                 },
                 { key: '1', label: 'Пресет: Глубокий фокус (~92%, симулятор)' },
                 { key: '2', label: 'Пресет: Рабочий поток (~78%, симулятор)' },
                 { key: '3', label: 'Пресет: Рассеивание внимания (~42%, симулятор)' },
                 { key: '4', label: 'Инъекция артефакта (моргание / ЭМГ ~240 мс, симулятор)' },
-                { key: '5', label: 'Пресет: Медитация / Спокойствие (~94% Alpha, симулятор)' },
-                { key: 'Space', label: 'Пауза / Продолжить поток (симулятор)' },
+                { key: '5', label: 'Пресет: Медитация / Спокойствие (~94% альфа, симулятор)' },
+                { key: 'Пробел', label: 'Пауза / Продолжить поток (симулятор)' },
               ].map((hk) => (
                 <div
                   key={hk.key}

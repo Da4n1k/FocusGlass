@@ -2,13 +2,17 @@ import type {
   BrainBitResistUpdate,
   BrainBitScanResult,
   BrainBitStreamMode,
+  DeviceSource,
   DeviceStatus,
   DistractionStatus,
   DumpSampleInput,
   EegDumpStatus,
   EEGTelemetry,
+  ExternalBridgeFrame,
   ForegroundWindowInfo,
   HudAction,
+  NetworkBridgeConfig,
+  NetworkBridgeStatus,
   OverlayFrame,
   OverlayInfo,
   LinuxBlurStatus,
@@ -53,7 +57,12 @@ function toBridgeError(command: string, raw: unknown): BridgeError {
  * безопасные заглушки, чтобы симулятор и БОС работали без нативной оболочки.
  */
 class TauriBridge {
-  private fallbackSource: 'simulator' | 'bluetooth' = 'simulator';
+  private fallbackSource: DeviceSource = 'simulator';
+  private fallbackNetworkBridgeConfig: NetworkBridgeConfig = {
+    enabled: false,
+    udpPort: 17890,
+    wsPort: 17891,
+  };
   private lastError: string | null = null;
 
   public isTauri(): boolean {
@@ -95,17 +104,29 @@ class TauriBridge {
     }
   }
 
-  private buildFallbackStatus(source: 'simulator' | 'bluetooth'): DeviceStatus {
+  private buildFallbackStatus(source: DeviceSource): DeviceStatus {
     if (source === 'bluetooth') {
       return {
         connected: false,
         deviceSource: 'bluetooth',
         connectionState: 'sdk_unavailable',
         batteryPercentage: 0,
-        deviceName: 'BrainBit BLE (not connected)',
+        deviceName: 'BrainBit BLE (не подключён)',
         samplingRateHz: 250,
         statusMessage:
-          'NeuroSDK2 adapter is not linked in this build yet. Switch to Simulator to test biofeedback.',
+          'Адаптер NeuroSDK2 доступен в десктопной сборке. Переключитесь на симулятор для проверки БОС.',
+      };
+    }
+
+    if (source === 'external') {
+      return {
+        connected: false,
+        deviceSource: 'external',
+        connectionState: 'disconnected',
+        batteryPercentage: 100,
+        deviceName: 'Внешнее ПО (UDP/WS мост)',
+        samplingRateHz: 10,
+        statusMessage: 'Ожидание внешнего потока [lower, upper, current] по локальному UDP/WS мосту.',
       };
     }
 
@@ -114,9 +135,24 @@ class TauriBridge {
       deviceSource: 'simulator',
       connectionState: 'simulated',
       batteryPercentage: 100,
-      deviceName: 'Synthetic EEG Generator (250 Hz)',
+      deviceName: 'Синтетический генератор ЭЭГ (250 Гц)',
       samplingRateHz: 250,
-      statusMessage: 'Synthetic 4-channel EEG stream active (demo/testing mode).',
+      statusMessage: 'Активен синтетический 4-канальный поток ЭЭГ (демо/тест).',
+    };
+  }
+
+  private buildFallbackNetworkBridgeStatus(): NetworkBridgeStatus {
+    return {
+      enabled: this.fallbackNetworkBridgeConfig.enabled,
+      udpPort: this.fallbackNetworkBridgeConfig.udpPort,
+      wsPort: this.fallbackNetworkBridgeConfig.wsPort,
+      udpActive: false,
+      wsActive: false,
+      packetsReceived: 0,
+      lastFrame: null,
+      lastError: this.fallbackNetworkBridgeConfig.enabled
+        ? 'Локальный UDP/WS мост доступен только в десктопном приложении.'
+        : null,
     };
   }
 
@@ -327,7 +363,7 @@ class TauriBridge {
     return this.buildFallbackStatus(this.fallbackSource);
   }
 
-  public async setDeviceSource(source: 'simulator' | 'bluetooth'): Promise<DeviceStatus> {
+  public async setDeviceSource(source: DeviceSource): Promise<DeviceStatus> {
     this.fallbackSource = source;
     if (this.isTauri()) {
       try {
@@ -337,6 +373,29 @@ class TauriBridge {
       }
     }
     return this.buildFallbackStatus(source);
+  }
+
+  // --- Локальный внешний сетевой мост (UDP / WebSocket) ---------------------
+
+  public async getNetworkBridgeStatus(): Promise<NetworkBridgeStatus> {
+    if (this.isTauri()) {
+      return this.invoke<NetworkBridgeStatus>('get_network_bridge_status');
+    }
+    return this.buildFallbackNetworkBridgeStatus();
+  }
+
+  public async setNetworkBridgeConfig(config: NetworkBridgeConfig): Promise<NetworkBridgeStatus> {
+    this.fallbackNetworkBridgeConfig = { ...config };
+    if (this.isTauri()) {
+      return this.invoke<NetworkBridgeStatus>('set_network_bridge_config', { config });
+    }
+    return this.buildFallbackNetworkBridgeStatus();
+  }
+
+  public listenExternalBridgeFrame(
+    cb: (frame: ExternalBridgeFrame) => void
+  ): Promise<() => void> {
+    return this.on<ExternalBridgeFrame>('external-biofeedback-frame', cb);
   }
 
   public async scanBrainBitDevices(durationMs?: number): Promise<BrainBitScanResult> {

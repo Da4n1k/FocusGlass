@@ -17,6 +17,7 @@ use crate::distraction::{
     RunningWindowInfo,
 };
 use crate::error::{AppError, AppResult};
+use crate::network_bridge::{NetworkBridgeConfig, NetworkBridgeState, NetworkBridgeStatus};
 use crate::overlay::{self, OverlayController, OverlayFrame, PixelRect, Rect};
 use crate::storage::{SessionRecord, SessionStore};
 
@@ -63,10 +64,11 @@ impl DeviceStatusResponse {
             device_source: "simulator".to_string(),
             connection_state: "simulated".to_string(),
             battery_percentage: 100,
-            device_name: "Synthetic EEG Generator (250 Hz)".to_string(),
+            device_name: "Симулятор ЭЭГ (250 Гц)".to_string(),
             sampling_rate_hz: 250,
-            status_message: "Synthetic 4-channel EEG stream active (demo/testing mode)."
-                .to_string(),
+            status_message:
+                "Активен синтетический 4-канальный поток ЭЭГ (режим демонстрации и тестирования)."
+                    .to_string(),
             stream_mode: None,
             device_address: None,
             serial_number: None,
@@ -80,7 +82,7 @@ impl DeviceStatusResponse {
 
     pub fn bluetooth_pending_with_reason(reason: Option<String>) -> Self {
         let message = reason.unwrap_or_else(|| {
-            "NeuroSDK2 library is unavailable in this runtime. Switch to Simulator or install neurosdk2-x64.dll."
+            "Библиотека NeuroSDK2 недоступна в текущей среде. Переключитесь на Симулятор или установите neurosdk2-x64.dll."
                 .to_string()
         });
         Self {
@@ -88,7 +90,7 @@ impl DeviceStatusResponse {
             device_source: "bluetooth".to_string(),
             connection_state: "sdk_unavailable".to_string(),
             battery_percentage: 0,
-            device_name: "BrainBit BLE (not connected)".to_string(),
+            device_name: "BrainBit BLE (не подключён)".to_string(),
             sampling_rate_hz: 250,
             status_message: message,
             stream_mode: Some("idle".to_string()),
@@ -104,15 +106,69 @@ impl DeviceStatusResponse {
             device_source: "bluetooth".to_string(),
             connection_state: "disconnected".to_string(),
             battery_percentage: 0,
-            device_name: "BrainBit BLE (not connected)".to_string(),
+            device_name: "BrainBit BLE (не подключён)".to_string(),
             sampling_rate_hz: 250,
             status_message:
-                "NeuroSDK2 ready. Turn on BrainBit and click «Scan BrainBit BLE» to connect."
+                "NeuroSDK2 готов к работе. Включите BrainBit и нажмите «Найти BrainBit BLE» для подключения."
                     .to_string(),
             stream_mode: Some("idle".to_string()),
             device_address: None,
             serial_number: None,
             sdk_available: Some(true),
+        }
+    }
+
+    pub fn external_bridge(status: Option<&NetworkBridgeStatus>) -> Self {
+        if let Some(s) = status
+            && s.enabled
+            && (s.udp_active || s.ws_active)
+        {
+            let status_message = if s.packets_received > 0 {
+                format!(
+                    "Внешнее ПО подключено (UDP 127.0.0.1:{}, WS 127.0.0.1:{}, пакетов: {}).",
+                    s.udp_port, s.ws_port, s.packets_received
+                )
+            } else {
+                format!(
+                    "Локальный мост активен (UDP 127.0.0.1:{}, WS 127.0.0.1:{}). Ожидание кадров от внешнего ПО.",
+                    s.udp_port, s.ws_port
+                )
+            };
+            return Self {
+                connected: true,
+                device_source: "external".to_string(),
+                connection_state: "connected".to_string(),
+                battery_percentage: 100,
+                device_name: format!("Внешний мост (UDP :{} / WS :{})", s.udp_port, s.ws_port),
+                sampling_rate_hz: 10,
+                status_message,
+                stream_mode: None,
+                device_address: None,
+                serial_number: None,
+                sdk_available: None,
+            };
+        }
+
+        let status_message = status
+            .and_then(|s| s.last_error.as_deref())
+            .map(|err| format!("Внешний сетевой мост не запущен: {err}"))
+            .unwrap_or_else(|| {
+                "Внешний сетевой мост остановлен. Включите UDP/WS-приёмник на вкладке «Устройство»."
+                    .to_string()
+            });
+
+        Self {
+            connected: false,
+            device_source: "external".to_string(),
+            connection_state: "disconnected".to_string(),
+            battery_percentage: 0,
+            device_name: "Внешний мост (UDP/WS)".to_string(),
+            sampling_rate_hz: 10,
+            status_message,
+            stream_mode: None,
+            device_address: None,
+            serial_number: None,
+            sdk_available: None,
         }
     }
 
@@ -122,6 +178,7 @@ impl DeviceStatusResponse {
         match source {
             "simulator" => Ok(Self::simulator()),
             "bluetooth" => Ok(Self::bluetooth_pending()),
+            "external" => Ok(Self::external_bridge(None)),
             other => Err(AppError::UnknownDeviceSource(other.to_string())),
         }
     }
@@ -159,16 +216,20 @@ pub struct BrainBitScanResponse {
 pub fn get_device_status(
     state: State<'_, DeviceManagerState>,
     driver: State<'_, BrainBitDriver>,
+    bridge: State<'_, NetworkBridgeState>,
 ) -> AppResult<DeviceStatusResponse> {
     let source = state
         .0
         .lock()
         .map_err(|_| AppError::LockPoisoned("device state"))?
         .clone();
-    if source == "bluetooth" {
-        Ok(driver.bluetooth_status())
-    } else {
-        Ok(DeviceStatusResponse::simulator())
+    match source.as_str() {
+        "bluetooth" => Ok(driver.bluetooth_status()),
+        "external" => {
+            let status = bridge.status()?;
+            Ok(DeviceStatusResponse::external_bridge(Some(&status)))
+        }
+        _ => Ok(DeviceStatusResponse::simulator()),
     }
 }
 
@@ -177,9 +238,10 @@ pub async fn set_device_source(
     source: String,
     state: State<'_, DeviceManagerState>,
     driver: State<'_, BrainBitDriver>,
+    bridge: State<'_, NetworkBridgeState>,
 ) -> AppResult<DeviceStatusResponse> {
     let validated = match source.as_str() {
-        "simulator" | "bluetooth" => source,
+        "simulator" | "bluetooth" | "external" => source,
         other => return Err(AppError::UnknownDeviceSource(other.to_string())),
     };
 
@@ -191,13 +253,40 @@ pub async fn set_device_source(
         *guard = validated.clone();
     }
 
-    if validated == "simulator" {
-        let drv = driver.inner().clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || drv.disconnect()).await;
-        Ok(DeviceStatusResponse::simulator())
-    } else {
-        Ok(driver.bluetooth_status())
+    match validated.as_str() {
+        "simulator" => {
+            let drv = driver.inner().clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || drv.disconnect()).await;
+            Ok(DeviceStatusResponse::simulator())
+        }
+        "external" => {
+            let drv = driver.inner().clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || drv.disconnect()).await;
+            let status = bridge.status()?;
+            Ok(DeviceStatusResponse::external_bridge(Some(&status)))
+        }
+        _ => Ok(driver.bluetooth_status()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Внешний локальный сетевой мост (UDP + WebSocket на 127.0.0.1)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_network_bridge_status(
+    bridge: State<'_, NetworkBridgeState>,
+) -> AppResult<NetworkBridgeStatus> {
+    bridge.status()
+}
+
+#[tauri::command]
+pub fn set_network_bridge_config(
+    config: NetworkBridgeConfig,
+    app: AppHandle,
+    bridge: State<'_, NetworkBridgeState>,
+) -> AppResult<NetworkBridgeStatus> {
+    bridge.set_config(config, app)
 }
 
 #[tauri::command]
@@ -717,7 +806,9 @@ pub fn quit_app(
     app: AppHandle,
     driver: State<'_, BrainBitDriver>,
     recorder: State<'_, Arc<EegDumpRecorder>>,
+    bridge: State<'_, NetworkBridgeState>,
 ) {
+    bridge.stop();
     let _ = recorder.stop();
     driver.shutdown();
     app.exit(0);
@@ -812,6 +903,27 @@ mod tests {
         let ble = DeviceStatusResponse::for_source("bluetooth").expect("bluetooth is known");
         assert!(!ble.connected);
         assert_eq!(ble.connection_state, "sdk_unavailable");
+
+        let ext = DeviceStatusResponse::for_source("external").expect("external is known");
+        assert!(!ext.connected);
+        assert_eq!(ext.device_source, "external");
+        assert_eq!(ext.connection_state, "disconnected");
+
+        let active_bridge = NetworkBridgeStatus {
+            enabled: true,
+            udp_port: 17890,
+            ws_port: 17891,
+            udp_active: true,
+            ws_active: true,
+            packets_received: 12,
+            last_frame: None,
+            last_error: None,
+        };
+        let ext_active = DeviceStatusResponse::external_bridge(Some(&active_bridge));
+        assert!(ext_active.connected);
+        assert_eq!(ext_active.device_source, "external");
+        assert_eq!(ext_active.connection_state, "connected");
+        assert!(ext_active.status_message.contains("127.0.0.1:17890"));
     }
 
     #[test]

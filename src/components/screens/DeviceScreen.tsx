@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   RotateCw,
   Bluetooth,
@@ -22,6 +22,9 @@ import {
   TrendingDown,
   TrendingUp,
   SlidersHorizontal,
+  Radio,
+  RotateCcw,
+  Terminal,
 } from 'lucide-react';
 import { useFocusStore } from '../../stores/useFocusStore';
 import { tauriBridge } from '../../services/tauriBridge';
@@ -110,6 +113,7 @@ function tierChipClasses(
 
 export const DeviceScreen: React.FC = () => {
   const {
+    isTauri,
     settings,
     updateSettings,
     deviceStatus,
@@ -130,8 +134,12 @@ export const DeviceScreen: React.FC = () => {
     startCalibration,
     cancelCalibration,
     applyCalibration,
+    resetCalibration,
     calibrationResult,
     activeCalibration,
+    networkBridgeStatus,
+    refreshNetworkBridgeStatus,
+    setNetworkBridgeConfig,
     recording,
     recordingStatus,
     setOnboardingStep,
@@ -147,10 +155,25 @@ export const DeviceScreen: React.FC = () => {
   const [actionError, setActionError] = useState<string | null>(null);
   const [fitActionError, setFitActionError] = useState<string | null>(null);
   const [openToolTab, setOpenToolTab] = useState<'none' | 'player' | 'guide'>('none');
+  const [udpPortInput, setUdpPortInput] = useState<string>(
+    String(networkBridgeStatus?.udpPort ?? 17890)
+  );
+  const [wsPortInput, setWsPortInput] = useState<string>(
+    String(networkBridgeStatus?.wsPort ?? 17891)
+  );
+  const [isApplyingBridge, setIsApplyingBridge] = useState(false);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [bridgePanelOpen, setBridgePanelOpen] = useState(false);
 
   const isSimulator = settings.deviceSource === 'simulator';
-  const isBleConnected = !isSimulator && deviceStatus.connected;
+  const isExternal = settings.deviceSource === 'external';
+  const isBluetooth = settings.deviceSource === 'bluetooth';
+  const isBleConnected = isBluetooth && deviceStatus.connected;
+  const isExternalListening = Boolean(
+    networkBridgeStatus?.udpActive || networkBridgeStatus?.wsActive
+  );
   const isStreamActive = isSimulator || isBleConnected;
+  const isSourceActive = isStreamActive || (isExternal && isExternalListening);
   const streamMode = deviceStatus.streamMode ?? 'idle';
   const isFitCheckMode = isBleConnected && streamMode === 'resist';
   const isBleSignalMode = isBleConnected && streamMode === 'signal';
@@ -158,6 +181,50 @@ export const DeviceScreen: React.FC = () => {
     deviceStatus.sdkAvailable !== false &&
     deviceStatus.connectionState !== 'sdk_unavailable' &&
     scanSdkAvailable !== false;
+
+  useEffect(() => {
+    void refreshNetworkBridgeStatus();
+  }, [refreshNetworkBridgeStatus]);
+
+  useEffect(() => {
+    if (networkBridgeStatus) {
+      setUdpPortInput(String(networkBridgeStatus.udpPort));
+      setWsPortInput(String(networkBridgeStatus.wsPort));
+    }
+  }, [networkBridgeStatus?.udpPort, networkBridgeStatus?.wsPort]);
+
+  const parsePort = (raw: string, fallback: number): number | null => {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 65535) {
+      return null;
+    }
+    return parsed || fallback;
+  };
+
+  const handleApplyBridgeConfig = async (enabledOverride?: boolean) => {
+    setBridgeError(null);
+    const udpPort = parsePort(udpPortInput, 17890);
+    const wsPort = parsePort(wsPortInput, 17891);
+    if (udpPort === null || wsPort === null) {
+      setBridgeError('Порты UDP и WebSocket должны быть целыми числами в диапазоне 1024–65535.');
+      return;
+    }
+    const nextEnabled = enabledOverride ?? Boolean(networkBridgeStatus?.enabled);
+    setIsApplyingBridge(true);
+    try {
+      await setNetworkBridgeConfig({ enabled: nextEnabled, udpPort, wsPort });
+    } catch (err) {
+      setBridgeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsApplyingBridge(false);
+    }
+  };
+
+  const sourceLabelFor = (src?: 'simulator' | 'bluetooth' | 'external'): string => {
+    if (src === 'bluetooth') return 'BrainBit BLE';
+    if (src === 'external') return 'Внешнее ПО';
+    return 'Симулятор';
+  };
 
   // --- BLE Actions ---
   const handleScan = async () => {
@@ -226,6 +293,12 @@ export const DeviceScreen: React.FC = () => {
 
   const handleStartRecalibrate = async () => {
     setFitActionError(null);
+    if (isExternal) {
+      setFitActionError(
+        'В режиме внешнего ПО пороги [нижняя..верхняя] передаются внешним приложением. Калибровка ЭЭГ доступна для BrainBit BLE и Симулятора.'
+      );
+      return;
+    }
     if (!isSimulator && !isBleConnected) {
       setOnboardingStep('connect');
       setActiveNav('onboarding');
@@ -403,16 +476,22 @@ export const DeviceScreen: React.FC = () => {
       }`
     : isSimulator
       ? 'демо-режим · калибровка ещё не проводилась'
-      : 'индивидуальные пороги ещё не настроены';
+      : isExternal
+        ? 'внешнее ПО · границы коридора задаются входящими пакетами UDP/WS'
+        : 'индивидуальные пороги ещё не настроены';
 
-  const statusPillStyle = !isStreamActive
-    ? 'bg-[#F87171]/[0.12] text-[#FCA5A5]'
+  const statusPillStyle = !isSourceActive
+    ? isExternal && !networkBridgeStatus?.enabled
+      ? 'bg-white/[0.06] text-[#A3ACC2]'
+      : 'bg-[#F87171]/[0.12] text-[#FCA5A5]'
     : isFitCheckMode
       ? 'bg-[#F59E0B]/[0.15] text-[#FCD34D]'
       : 'bg-[#34D399]/[0.12] text-[#6EE7B7]';
 
-  const statusDotStyle = !isStreamActive
-    ? 'bg-[#F87171] shadow-[0_0_0_3px_rgba(248,113,113,0.18)]'
+  const statusDotStyle = !isSourceActive
+    ? isExternal && !networkBridgeStatus?.enabled
+      ? 'bg-[#6E7891]'
+      : 'bg-[#F87171] shadow-[0_0_0_3px_rgba(248,113,113,0.18)]'
     : isFitCheckMode
       ? 'bg-[#FBBF24] shadow-[0_0_0_3px_rgba(251,191,36,0.18)]'
       : 'bg-[#34D399] shadow-[0_0_0_3px_rgba(52,211,153,0.18)]';
@@ -440,6 +519,185 @@ export const DeviceScreen: React.FC = () => {
 
   const toggleToolTab = (tab: 'player' | 'guide') => {
     setOpenToolTab((prev) => (prev === tab ? 'none' : tab));
+  };
+
+  const renderExternalBridgeControls = () => {
+    const lastFrame = networkBridgeStatus?.lastFrame;
+    const enabled = Boolean(networkBridgeStatus?.enabled);
+    const udpActive = Boolean(networkBridgeStatus?.udpActive);
+    const wsActive = Boolean(networkBridgeStatus?.wsActive);
+    const packetsReceived = networkBridgeStatus?.packetsReceived ?? 0;
+
+    return (
+      <div className="p-4 rounded-xl bg-[#0E1322] border border-[#38BDF8]/25 space-y-3.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <Radio className={`w-4 h-4 shrink-0 ${isExternalListening ? 'text-[#34D399]' : 'text-[#38BDF8]'}`} />
+            <div>
+              <div className="text-[13px] font-semibold text-[#EEF1F8]">
+                Внешнее ПО (UDP / WebSocket мост)
+              </div>
+              <div className="text-[11px] text-[#6E7891]">
+                Приём <span className="font-mono text-[#A3ACC2]">[нижняя, верхняя, текущее]</span> строго на{' '}
+                <span className="font-mono text-[#A3ACC2]">127.0.0.1</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <span className="text-[11px] text-[#A3ACC2]">
+              {enabled ? 'Включён' : 'Выключен'}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enabled}
+              aria-label="Включить локальный UDP/WS мост"
+              disabled={isApplyingBridge}
+              onClick={() => void handleApplyBridgeConfig(!enabled)}
+              className={`w-[42px] h-[24px] rounded-full transition-colors relative shrink-0 cursor-pointer disabled:opacity-50 ${
+                enabled ? 'bg-[#34D399]' : 'bg-[#2A3350]'
+              }`}
+            >
+              <span
+                className={`block w-[18px] h-[18px] rounded-full transition-all duration-200 absolute top-[3px] ${
+                  enabled ? 'left-[21px] bg-[#0B0F1A]' : 'left-[3px] bg-[#C9D1E3]'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        {/* Listening status badges & Packet Counter */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] flex items-center gap-1.5 ${
+              udpActive
+                ? 'bg-[#34D399]/10 border-[#34D399]/30 text-[#6EE7B7]'
+                : 'bg-white/[0.04] border-white/[0.08] text-[#A3ACC2]'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${udpActive ? 'bg-[#34D399]' : 'bg-[#6E7891]'}`}
+            />
+            UDP :{networkBridgeStatus?.udpPort ?? 17890} · {udpActive ? 'слушает' : 'выкл'}
+          </span>
+          <span
+            className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] flex items-center gap-1.5 ${
+              wsActive
+                ? 'bg-[#34D399]/10 border-[#34D399]/30 text-[#6EE7B7]'
+                : 'bg-white/[0.04] border-white/[0.08] text-[#A3ACC2]'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${wsActive ? 'bg-[#34D399]' : 'bg-[#6E7891]'}`}
+            />
+            WS :{networkBridgeStatus?.wsPort ?? 17891} · {wsActive ? 'слушает' : 'выкл'}
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-[#131A2A] border border-white/[0.07] font-mono text-[11px] text-[#C9D1E3]">
+            Пакетов: <strong className="text-[#EEF1F8]">{packetsReceived.toLocaleString('ru-RU')}</strong>
+          </span>
+        </div>
+
+        {/* Ports Config + Apply */}
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="text-[10.5px] text-[#A3ACC2]">Порт UDP</span>
+            <input
+              type="number"
+              min={1024}
+              max={65535}
+              value={udpPortInput}
+              onChange={(e) => setUdpPortInput(e.target.value)}
+              aria-label="Порт UDP моста"
+              className="w-24 h-[32px] px-2.5 rounded-lg bg-[#131A2A] border border-white/10 focus:border-[#38BDF8]/50 outline-none font-mono text-xs text-[#EEF1F8]"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[10.5px] text-[#A3ACC2]">Порт WebSocket</span>
+            <input
+              type="number"
+              min={1024}
+              max={65535}
+              value={wsPortInput}
+              onChange={(e) => setWsPortInput(e.target.value)}
+              aria-label="Порт WebSocket моста"
+              className="w-24 h-[32px] px-2.5 rounded-lg bg-[#131A2A] border border-white/10 focus:border-[#38BDF8]/50 outline-none font-mono text-xs text-[#EEF1F8]"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={isApplyingBridge}
+            onClick={() => void handleApplyBridgeConfig()}
+            className="h-[32px] px-3.5 rounded-lg bg-[#FF7A2F] hover:bg-[#ff8944] text-[#1A0E06] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {isApplyingBridge && <Loader2 className="w-3 h-3 animate-spin" />}
+            <span>Применить</span>
+          </button>
+          <button
+            type="button"
+            disabled={isApplyingBridge}
+            onClick={() => void refreshNetworkBridgeStatus()}
+            title="Обновить статус моста"
+            className="h-[32px] px-2.5 rounded-lg bg-[#1A2236] hover:bg-[#232D46] border border-white/[0.08] text-[#C9D1E3] hover:text-[#EEF1F8] flex items-center gap-1 text-xs cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Статус</span>
+          </button>
+        </div>
+
+        {/* Last received frame readout */}
+        <div className="p-2.5 rounded-lg bg-[#131A2A] border border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span className="text-[#A3ACC2]">Последний кадр [нижн., верхн., тек.]:</span>
+          {lastFrame ? (
+            <span className="font-mono text-[#EEF1F8] flex items-center gap-1.5 flex-wrap">
+              <span className="px-1.5 py-0.5 rounded bg-[#38BDF8]/15 text-[#7DD3FC] uppercase text-[10px]">
+                {lastFrame.protocol}
+              </span>
+              <span>
+                [{Math.round(lastFrame.lowerBound)}%, {Math.round(lastFrame.upperBound)}%,{' '}
+                <strong className="text-[#34D399]">{lastFrame.currentValue.toFixed(1)}%</strong>]
+              </span>
+              {lastFrame.invert && (
+                <span className="px-1.5 py-0.5 rounded bg-[#FBBF24]/15 text-[#FDE68A] text-[10px]">
+                  инверсия
+                </span>
+              )}
+            </span>
+          ) : (
+            <span className="font-mono text-[#6E7891]">ожидание пакетов…</span>
+          )}
+        </div>
+
+        {/* Bridge Error */}
+        {(bridgeError || networkBridgeStatus?.lastError) && (
+          <div
+            role="alert"
+            className="p-2.5 rounded-lg bg-[#F87171]/10 border border-[#F87171]/30 text-[11px] text-[#FCA5A5] flex items-start gap-2"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 text-[#F87171] shrink-0 mt-0.5" />
+            <span>{bridgeError || networkBridgeStatus?.lastError}</span>
+          </div>
+        )}
+
+        {/* 1-line CLI test hint */}
+        <div className="p-2.5 rounded-lg bg-[#0B0F1A] border border-white/[0.07] space-y-1">
+          <div className="flex items-center gap-1.5 text-[10.5px] text-[#A3ACC2]">
+            <Terminal className="w-3 h-3 text-[#38BDF8]" />
+            <span>Быстрый тест из терминала (10 Гц по UDP):</span>
+          </div>
+          <code className="block font-mono text-[11px] text-[#7DD3FC] select-text break-all">
+            node scripts/external-bridge-demo.mjs
+          </code>
+        </div>
+
+        {!isTauri && (
+          <p className="text-[10.5px] text-[#6E7891]">
+            Локальные сокеты UDP/WS активны в десктопном приложении FocusGlass (.exe).
+          </p>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -487,9 +745,11 @@ export const DeviceScreen: React.FC = () => {
                 <h2 className="text-[19px] leading-[1.2] font-bold tracking-tight text-[#EEF1F8] truncate">
                   {isSimulator
                     ? 'Симулятор ЭЭГ'
-                    : deviceStatus.deviceName || 'BrainBit BLE'}
+                    : isExternal
+                      ? 'Внешнее ПО (UDP/WS)'
+                      : deviceStatus.deviceName || 'BrainBit BLE'}
                 </h2>
-                {!isSimulator && (deviceStatus.deviceAddress || deviceStatus.serialNumber) && (
+                {isBluetooth && (deviceStatus.deviceAddress || deviceStatus.serialNumber) && (
                   <p className="text-[11px] text-[#6E7891] font-mono mt-1 truncate">
                     {deviceStatus.deviceAddress}
                     {deviceStatus.serialNumber ? ` · S/N ${deviceStatus.serialNumber}` : ''}
@@ -504,25 +764,35 @@ export const DeviceScreen: React.FC = () => {
                     <span>
                       {isSimulator
                         ? 'Демо-поток'
-                        : isBleConnected
-                          ? isFitCheckMode
-                            ? 'Проверка посадки'
-                            : isBleSignalMode
-                              ? 'ЭЭГ 250 Гц'
-                              : 'Подключён'
-                          : 'Отключён'}
+                        : isExternal
+                          ? isExternalListening
+                            ? 'Мост слушает'
+                            : networkBridgeStatus?.enabled
+                              ? 'Мост запускается'
+                              : 'Мост выключен'
+                          : isBleConnected
+                            ? isFitCheckMode
+                              ? 'Проверка посадки'
+                              : isBleSignalMode
+                                ? 'ЭЭГ 250 Гц'
+                                : 'Подключён'
+                            : 'Отключён'}
                     </span>
                   </span>
 
-                  <span className="h-[26px] px-3 rounded-full bg-white/[0.06] text-[#C9D1E3] flex items-center gap-1.5 text-[12px] font-medium tabular-nums">
-                    <Battery className="w-3.5 h-3.5 text-[#C9D1E3]" />
-                    <span>
-                      {isStreamActive ? `${deviceStatus.batteryPercentage}%` : '—'}
+                  {!isExternal && (
+                    <span className="h-[26px] px-3 rounded-full bg-white/[0.06] text-[#C9D1E3] flex items-center gap-1.5 text-[12px] font-medium tabular-nums">
+                      <Battery className="w-3.5 h-3.5 text-[#C9D1E3]" />
+                      <span>
+                        {isStreamActive ? `${deviceStatus.batteryPercentage}%` : '—'}
+                      </span>
                     </span>
-                  </span>
+                  )}
 
                   <span className="h-[26px] px-3 rounded-full bg-white/[0.06] text-[#C9D1E3] flex items-center text-[12px] font-medium tabular-nums">
-                    {deviceStatus.samplingRateHz || 250} Гц
+                    {isExternal
+                      ? `UDP ${networkBridgeStatus?.udpPort ?? 17890}`
+                      : `${deviceStatus.samplingRateHz || 250} Гц`}
                   </span>
                 </div>
               </div>
@@ -530,10 +800,10 @@ export const DeviceScreen: React.FC = () => {
 
             <div className="h-px bg-white/[0.07]" />
 
-            {/* Signal Source Selector */}
+            {/* Signal Source Selector (3 Options: BrainBit BLE / Симулятор / Внешнее ПО) */}
             <div>
               <div className="text-[14px] font-semibold text-[#EEF1F8]">Источник сигнала</div>
-              <div className="mt-2.5 h-[46px] p-[4px] rounded-[12px] bg-[#0E1322] border border-white/[0.07] grid grid-cols-2 gap-1">
+              <div className="mt-2.5 p-[4px] rounded-[12px] bg-[#0E1322] border border-white/[0.07] grid grid-cols-1 sm:grid-cols-3 gap-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -542,14 +812,14 @@ export const DeviceScreen: React.FC = () => {
                     setScanSdkAvailable(null);
                     updateSettings({ deviceSource: 'bluetooth' });
                   }}
-                  className={`h-full rounded-[9px] flex items-center justify-center gap-2 text-[13px] font-semibold transition-colors cursor-pointer ${
-                    !isSimulator
+                  className={`min-h-[38px] px-2.5 rounded-[9px] flex items-center justify-center gap-1.5 text-[12.5px] font-semibold transition-colors cursor-pointer ${
+                    isBluetooth
                       ? 'bg-[#FF7A2F] text-[#1A0E06]'
                       : 'text-[#A3ACC2] hover:text-[#EEF1F8]'
                   }`}
                 >
-                  <Headphones className="w-3.5 h-3.5" />
-                  <span>Обруч BrainBit</span>
+                  <Headphones className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">BrainBit BLE</span>
                 </button>
                 <button
                   type="button"
@@ -559,14 +829,32 @@ export const DeviceScreen: React.FC = () => {
                     setFitActionError(null);
                     updateSettings({ deviceSource: 'simulator' });
                   }}
-                  className={`h-full rounded-[9px] flex items-center justify-center gap-2 text-[13px] font-semibold transition-colors cursor-pointer ${
+                  className={`min-h-[38px] px-2.5 rounded-[9px] flex items-center justify-center gap-1.5 text-[12.5px] font-semibold transition-colors cursor-pointer ${
                     isSimulator
                       ? 'bg-[#FF7A2F] text-[#1A0E06]'
                       : 'text-[#A3ACC2] hover:text-[#EEF1F8]'
                   }`}
                 >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>Демо-режим</span>
+                  <Play className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Симулятор</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScanMessage(null);
+                    setActionError(null);
+                    setFitActionError(null);
+                    updateSettings({ deviceSource: 'external' });
+                    void refreshNetworkBridgeStatus();
+                  }}
+                  className={`min-h-[38px] px-2.5 rounded-[9px] flex items-center justify-center gap-1.5 text-[12.5px] font-semibold transition-colors cursor-pointer ${
+                    isExternal
+                      ? 'bg-[#FF7A2F] text-[#1A0E06]'
+                      : 'text-[#A3ACC2] hover:text-[#EEF1F8]'
+                  }`}
+                >
+                  <Radio className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Внешнее ПО (UDP/WS)</span>
                 </button>
               </div>
             </div>
@@ -575,12 +863,12 @@ export const DeviceScreen: React.FC = () => {
             {deviceStatus.statusMessage && (
               <div
                 className={`p-3 rounded-xl border text-[11px] leading-relaxed flex items-start gap-2 ${
-                  isSimulator || isBleConnected || sdkAvailable
+                  isSimulator || isExternal || isBleConnected || sdkAvailable
                     ? 'bg-white/[0.03] border-white/[0.08] text-[#A3ACC2]'
                     : 'bg-[#F59E0B]/[0.10] border-[#F59E0B]/[0.30] text-[#FDE68A]'
                 }`}
               >
-                {!isSimulator && !isBleConnected && !sdkAvailable && (
+                {isBluetooth && !isBleConnected && !sdkAvailable && (
                   <AlertTriangle className="w-4 h-4 text-[#FBBF24] shrink-0 mt-0.5" />
                 )}
                 <span>{deviceStatus.statusMessage}</span>
@@ -597,8 +885,8 @@ export const DeviceScreen: React.FC = () => {
               </div>
             )}
 
-            {/* Real BrainBit BLE Controls & Discovery List */}
-            {!isSimulator ? (
+            {/* Source-Specific Panel: BrainBit BLE / Simulator / External Bridge */}
+            {isBluetooth ? (
               <div className="space-y-3 pt-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -620,7 +908,7 @@ export const DeviceScreen: React.FC = () => {
                     className="h-[36px] px-4 rounded-[10px] bg-[#1F2840] hover:bg-[#273250] border border-white/[0.10] text-[13px] font-medium text-[#EEF1F8] flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
-                    <span>{isScanning ? 'Сканирование (4 с)...' : 'Scan BrainBit BLE'}</span>
+                    <span>{isScanning ? 'Сканирование (4 с)...' : 'Найти BrainBit BLE'}</span>
                   </button>
 
                   {isBleConnected && (
@@ -718,10 +1006,12 @@ export const DeviceScreen: React.FC = () => {
                   </div>
                 )}
               </div>
+            ) : isExternal ? (
+              renderExternalBridgeControls()
             ) : (
               <div className="p-3.5 rounded-xl bg-[#0E1322] border border-white/[0.06] space-y-2.5 text-xs text-[#A3ACC2]">
                 <p className="leading-relaxed">
-                  Активен синтетический генератор 250 Гц (Alpha/Beta/Theta). Используйте клавиши{' '}
+                  Активен синтетический генератор 250 Гц (альфа / бета / тета). Используйте клавиши{' '}
                   <span className="font-mono text-[#EEF1F8]">1–5</span> для смены состояний и
                   нажимайте на электроды справа, чтобы проверить реакцию на обрыв контакта.
                 </p>
@@ -739,6 +1029,43 @@ export const DeviceScreen: React.FC = () => {
                     <span>Подключить физический BrainBit</span>
                   </button>
                 </div>
+              </div>
+            )}
+
+            {/* Collapsible External Bridge Card when BLE/Simulator is selected */}
+            {!isExternal && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setBridgePanelOpen((open) => !open)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0E1322] hover:bg-[#161F34] border border-white/[0.07] flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2 text-[#C9D1E3] font-medium">
+                    <Radio
+                      className={`w-3.5 h-3.5 ${
+                        isExternalListening ? 'text-[#34D399]' : 'text-[#38BDF8]'
+                      }`}
+                    />
+                    <span>Сетевой мост внешнего ПО (UDP/WS)</span>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
+                        isExternalListening
+                          ? 'bg-[#34D399]/15 text-[#6EE7B7]'
+                          : 'bg-white/[0.06] text-[#6E7891]'
+                      }`}
+                    >
+                      {isExternalListening
+                        ? `активен · ${networkBridgeStatus?.packetsReceived ?? 0}`
+                        : 'выкл'}
+                    </span>
+                  </span>
+                  {bridgePanelOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-[#A3ACC2]" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-[#A3ACC2]" />
+                  )}
+                </button>
+                {bridgePanelOpen && <div className="mt-2.5">{renderExternalBridgeControls()}</div>}
               </div>
             )}
           </div>
@@ -973,28 +1300,34 @@ export const DeviceScreen: React.FC = () => {
                   <ShieldAlert className="w-4 h-4 shrink-0" />
                 )}
                 <span>
-                  {!isStreamActive
-                    ? 'Нет активного подключения BrainBit'
-                    : isBleSignalMode
-                      ? allQualityOk
-                        ? 'Поток ЭЭГ 250 Гц активен — контакт стабилен'
-                        : 'Потеря контакта в потоке ЭЭГ'
-                      : diagnostic.headline}
+                  {isExternal
+                    ? 'Режим внешнего ПО (UDP/WS мост)'
+                    : !isStreamActive
+                      ? 'Нет активного подключения BrainBit'
+                      : isBleSignalMode
+                        ? allQualityOk
+                          ? 'Поток ЭЭГ 250 Гц активен — контакт стабилен'
+                          : 'Потеря контакта в потоке ЭЭГ'
+                        : diagnostic.headline}
                 </span>
               </span>
-              <span className="font-mono shrink-0">{displayedOkCount}/4 ОК</span>
+              <span className="font-mono shrink-0">
+                {isExternal ? 'UDP/WS' : `${displayedOkCount}/4 ОК`}
+              </span>
             </div>
 
             <p className="text-[11px] leading-relaxed opacity-90">
-              {!isStreamActive
-                ? 'Подключите обруч BrainBit в карточке слева, чтобы запустить живую проверку посадки (кОм).'
-                : isBleSignalMode
-                  ? allQualityOk
-                    ? isBleSignalWithoutFitData
-                      ? 'Все 4 электрода передают сигнал. Нажмите «Проверить посадку (Импеданс)», чтобы измерить сопротивление в кОм.'
-                      : 'Все 4 электрода передают сигнал · отображаются значения последнего замера посадки.'
-                    : 'Один или несколько электродов потеряли контакт. Нажмите «Проверить посадку (Импеданс)», чтобы поправить обруч.'
-                  : diagnostic.guidance}
+              {isExternal
+                ? 'В режиме внешнего ПО FocusGlass получает готовые значения [нижняя, верхняя, текущее] по локальному мосту — проверка сухих электродов T3/T4/O1/O2 выполняется на стороне внешнего приложения.'
+                : !isStreamActive
+                  ? 'Подключите обруч BrainBit в карточке слева, чтобы запустить живую проверку посадки (кОм).'
+                  : isBleSignalMode
+                    ? allQualityOk
+                      ? isBleSignalWithoutFitData
+                        ? 'Все 4 электрода передают сигнал. Нажмите «Проверить посадку (Импеданс)», чтобы измерить сопротивление в кОм.'
+                        : 'Все 4 электрода передают сигнал · отображаются значения последнего замера посадки.'
+                      : 'Один или несколько электродов потеряли контакт. Нажмите «Проверить посадку (Импеданс)», чтобы поправить обруч.'
+                    : diagnostic.guidance}
             </p>
 
             {/* 3 s Fit Check hold progress bar during live resist mode */}
@@ -1085,7 +1418,7 @@ export const DeviceScreen: React.FC = () => {
 
             <button
               type="button"
-              disabled={isSwitchingMode || isCalibrating}
+              disabled={isSwitchingMode || isCalibrating || isExternal}
               onClick={() => void handleStartRecalibrate()}
               className="h-[36px] px-4 rounded-[10px] bg-[#1F2840] hover:bg-[#273250] border border-white/[0.08] text-[13px] font-medium text-[#EEF1F8] flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
@@ -1096,11 +1429,11 @@ export const DeviceScreen: React.FC = () => {
         </div>
       </div>
 
-      {/* Calibration Card: "Ваша норма" with 10s / 30s toggle + confidence / fatigueDrift */}
+      {/* Calibration Card: "Ваша норма" with 10s / 30s toggle + IAF + Reset Calibration */}
       <div className="p-6 rounded-[20px] bg-[#131A2A] border border-white/[0.06] space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-[16px] font-semibold text-[#EEF1F8]">
                 Ваша норма и калибровка
               </h3>
@@ -1113,6 +1446,15 @@ export const DeviceScreen: React.FC = () => {
               >
                 {appliedForSource ? 'Применена' : 'Не применена'}
               </span>
+              <span className="h-[22px] px-2.5 rounded-full bg-[#38BDF8]/[0.12] border border-[#38BDF8]/25 text-[#BAE6FD] text-[11px] font-medium inline-flex items-center">
+                Источник: {sourceLabelFor(displayedCalibration?.deviceSource ?? settings.deviceSource)}
+              </span>
+              {typeof displayedCalibration?.iafHz === 'number' &&
+                Number.isFinite(displayedCalibration.iafHz) && (
+                  <span className="h-[22px] px-2.5 rounded-full bg-[#A78BFA]/[0.15] border border-[#A78BFA]/30 text-[#DDD6FE] text-[11px] font-mono font-semibold inline-flex items-center">
+                    IAF {displayedCalibration.iafHz.toFixed(1)} Гц
+                  </span>
+                )}
             </div>
             <p className="text-[13px] text-[#A3ACC2] mt-1">{baselineLabel}</p>
           </div>
@@ -1192,7 +1534,7 @@ export const DeviceScreen: React.FC = () => {
         {/* Valid Calibration Metrics or CTA */}
         {displayedCalibration ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
               <div className="p-3.5 rounded-xl bg-[#0E1322] border border-white/[0.05]">
                 <span className="text-[11px] text-[#A3ACC2]">Фокус</span>
                 <div className="text-[22px] leading-[1.2] font-bold text-[#FF7A2F] tabular-nums mt-0.5">
@@ -1219,6 +1561,22 @@ export const DeviceScreen: React.FC = () => {
                   {Math.round(displayedCalibration.recommendedThreshold)}%
                 </div>
                 <span className="text-[10px] text-[#6E7891]">рекомендуемый</span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#0E1322] border border-white/[0.05]">
+                <span className="text-[11px] text-[#A3ACC2]">IAF (Гц)</span>
+                <div className="text-[22px] leading-[1.2] font-bold text-[#A78BFA] tabular-nums mt-0.5">
+                  {typeof displayedCalibration.iafHz === 'number' &&
+                  Number.isFinite(displayedCalibration.iafHz)
+                    ? `${displayedCalibration.iafHz.toFixed(1)}`
+                    : '—'}
+                </div>
+                <span className="text-[10px] text-[#6E7891]">
+                  {typeof displayedCalibration.iafHz === 'number' &&
+                  Number.isFinite(displayedCalibration.iafHz)
+                    ? 'личная α-частота'
+                    : 'станд. 8–13 Гц'}
+                </span>
               </div>
 
               <div className="p-3.5 rounded-xl bg-[#0E1322] border border-white/[0.05]">
@@ -1256,6 +1614,16 @@ export const DeviceScreen: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-2.5">
+              {activeCalibration && (
+                <button
+                  type="button"
+                  onClick={() => resetCalibration()}
+                  className="h-[34px] px-4 rounded-[10px] bg-[#F87171]/[0.10] hover:bg-[#F87171]/[0.18] border border-[#F87171]/[0.28] text-[12px] font-medium text-[#FCA5A5] flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Сбросить калибровку</span>
+                </button>
+              )}
               {!isDisplayedApplied && latestValidForSource && (
                 <button
                   type="button"
@@ -1267,7 +1635,7 @@ export const DeviceScreen: React.FC = () => {
               )}
               <button
                 type="button"
-                disabled={isCalibrating || isSwitchingMode}
+                disabled={isCalibrating || isSwitchingMode || isExternal}
                 onClick={() => void handleStartRecalibrate()}
                 className="h-[34px] px-4 rounded-[10px] bg-[#1F2840] hover:bg-[#273250] border border-white/[0.08] text-[12px] font-medium text-[#EEF1F8] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45"
               >
@@ -1280,17 +1648,31 @@ export const DeviceScreen: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
             <span className="h-[28px] px-3 rounded-full bg-[#F59E0B]/[0.12] text-[#FCD34D] text-[13px] font-medium inline-flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-[#F59E0B]" />
-              <span>Нужна калибровка</span>
+              <span>{isExternal ? 'Калибровка не требуется' : 'Нужна калибровка'}</span>
             </span>
-            <button
-              type="button"
-              disabled={isCalibrating || isSwitchingMode}
-              onClick={() => void handleStartRecalibrate()}
-              className="inline-flex items-center gap-1.5 text-[14px] font-semibold text-[#FF7A2F] hover:text-[#FF8B47] underline underline-offset-4 transition-colors cursor-pointer disabled:opacity-45"
-            >
-              <span>Пройти калибровку ({calibrationDurationSeconds} с)</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {activeCalibration && (
+                <button
+                  type="button"
+                  onClick={() => resetCalibration()}
+                  className="h-[34px] px-3.5 rounded-[10px] bg-[#F87171]/[0.10] hover:bg-[#F87171]/[0.18] border border-[#F87171]/[0.28] text-[12px] font-medium text-[#FCA5A5] flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Сбросить калибровку</span>
+                </button>
+              )}
+              {!isExternal && (
+                <button
+                  type="button"
+                  disabled={isCalibrating || isSwitchingMode}
+                  onClick={() => void handleStartRecalibrate()}
+                  className="inline-flex items-center gap-1.5 text-[14px] font-semibold text-[#FF7A2F] hover:text-[#FF8B47] underline underline-offset-4 transition-colors cursor-pointer disabled:opacity-45"
+                >
+                  <span>Пройти калибровку ({calibrationDurationSeconds} с)</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

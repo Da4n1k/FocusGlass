@@ -18,6 +18,7 @@ thiserror = "2.0"
 crossbeam-channel = "0.5"
 libloading = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
+tungstenite = "0.30"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Already pulled in by tauri/wry; used directly to ask GDK whether the screen is composited.

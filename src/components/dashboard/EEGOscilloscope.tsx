@@ -1,26 +1,36 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity } from 'lucide-react';
+import { Activity, Waves } from 'lucide-react';
 import { simulationEngine } from '../../services/simulationEngine';
 import { useFocusStore } from '../../stores/useFocusStore';
 import { GlassPanel } from '../glass/GlassPanel';
 import { GlassBadge } from '../glass/GlassBadge';
 
 const CHANNELS = [
-  { key: 't3', label: 'T3 (Left Temporal)', color: '#00D2FF' },
-  { key: 't4', label: 'T4 (Right Temporal)', color: '#FF6600' },
-  { key: 'o1', label: 'O1 (Left Occipital)', color: '#A78BFA' },
-  { key: 'o2', label: 'O2 (Right Occipital)', color: '#34D399' },
+  { key: 't3', label: 'T3 (левый висок)', color: '#00D2FF' },
+  { key: 't4', label: 'T4 (правый висок)', color: '#FF6600' },
+  { key: 'o1', label: 'O1 (затылок слева)', color: '#A78BFA' },
+  { key: 'o2', label: 'O2 (затылок справа)', color: '#34D399' },
 ] as const;
 
 export const EEGOscilloscope: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [timeScale, setTimeScale] = useState<number>(2);
   const [uvRange, setUvRange] = useState<number>(150);
-  const { settings, deviceStatus, isPaused, telemetry } = useFocusStore();
+  const { settings, deviceStatus, isPaused, telemetry, activeCalibration } = useFocusStore();
 
   const isSimulator = settings.deviceSource === 'simulator';
-  const isStreamActive = isSimulator || deviceStatus.connected;
-  const spectrum = telemetry?.spectrum;
+  const isExternal = settings.deviceSource === 'external';
+  const isStreamActive =
+    isSimulator || (settings.deviceSource === 'bluetooth' && deviceStatus.connected);
+  const spectrum = telemetry?.spectrum ?? telemetry?.bandPowers;
+  const lowBeta = spectrum?.lowBeta;
+  const highBeta = spectrum?.highBeta;
+  const emgRatio = telemetry?.emgHighBetaRatio;
+  const detectedIafHz = activeCalibration?.iafHz ?? telemetry?.iafHz;
+  const hasIaf = typeof detectedIafHz === 'number' && Number.isFinite(detectedIafHz);
+  const isHighEmg =
+    (typeof emgRatio === 'number' && emgRatio > 1.2) ||
+    (typeof highBeta === 'number' && highBeta >= 28);
 
   useEffect(() => {
     let animationFrameId: number;
@@ -125,8 +135,8 @@ export const EEGOscilloscope: React.FC = () => {
 
           const hasLargeDc = Math.abs(dcMean) >= 500;
           const readout = hasLargeDc
-            ? `${lastAcUv >= 0 ? '+' : ''}${lastAcUv.toFixed(1)} µV  (DC ${dcMean >= 0 ? '+' : ''}${(dcMean / 1000).toFixed(1)} mV)`
-            : `${lastAcUv >= 0 ? '+' : ''}${lastAcUv.toFixed(1)} µV`;
+            ? `${lastAcUv >= 0 ? '+' : ''}${lastAcUv.toFixed(1)} мкВ  (DC ${dcMean >= 0 ? '+' : ''}${(dcMean / 1000).toFixed(1)} мВ)`
+            : `${lastAcUv >= 0 ? '+' : ''}${lastAcUv.toFixed(1)} мкВ`;
           ctx.fillStyle = ch.color;
           ctx.font = '11px "JetBrains Mono", monospace';
           const textWidth = ctx.measureText(readout).width;
@@ -159,37 +169,53 @@ export const EEGOscilloscope: React.FC = () => {
 
   return (
     <GlassPanel variant="card" className="p-4 overflow-hidden">
-      <div className="flex items-center justify-between mb-3 pb-2 border-b border-white/10">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-white/10">
         <div className="flex items-center gap-2">
           <div className="p-1.5 rounded-lg bg-cyan-500/20 text-[#00D2FF]">
             <Activity className="w-4 h-4" />
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-white">4-Channel EEG Oscilloscope</h3>
+            <h3 className="text-sm font-semibold text-white">Осциллограф ЭЭГ (4 канала)</h3>
             <p className="text-[11px] text-slate-400">
               {isSimulator
-                ? '250 Hz Synthetic Waveform (Alpha / Beta / Theta + 50 Hz open-lead model)'
-                : '250 Hz BrainBit Raw Signal (T3, T4, O1, O2)'}
+                ? 'Синтетический сигнал 250 Гц (θ / α / Low-β / High-β + модель обрыва 50 Гц)'
+                : isExternal
+                  ? 'Режим внешнего ПО (UDP/WS) — сырые каналы ЭЭГ не передаются'
+                  : 'Сырой сигнал BrainBit 250 Гц (T3, T4, O1, O2)'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
-          {!isStreamActive ? (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {hasIaf && (
+            <span
+              title="Индивидуальная альфа-частота (IAF): спектральные полосы θ/α/β сдвинуты под ваш пик"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#A78BFA]/15 border border-[#A78BFA]/35 text-[#DDD6FE] text-[11px] font-mono font-semibold"
+            >
+              <Waves className="w-3 h-3 text-[#A78BFA]" />
+              <span>IAF {detectedIafHz.toFixed(1)} Гц</span>
+            </span>
+          )}
+
+          {isExternal ? (
+            <GlassBadge variant="neutral" pulse={false}>
+              Внешнее ПО
+            </GlassBadge>
+          ) : !isStreamActive ? (
             <GlassBadge variant="red" pulse={false}>
-              No BLE Stream
+              Нет потока BLE
             </GlassBadge>
           ) : isPaused && isSimulator ? (
             <GlassBadge variant="neutral" pulse={false}>
-              Paused
+              Пауза
             </GlassBadge>
           ) : isSimulator ? (
             <GlassBadge variant="orange" pulse={true}>
-              Sim 250 Hz
+              Сим. 250 Гц
             </GlassBadge>
           ) : (
             <GlassBadge variant="green" pulse={true}>
-              Live 250 Hz
+              ЭЭГ 250 Гц
             </GlassBadge>
           )}
 
@@ -197,6 +223,7 @@ export const EEGOscilloscope: React.FC = () => {
             {[100, 150, 300, 1000].map((range) => (
               <button
                 key={range}
+                type="button"
                 onClick={() => setUvRange(range)}
                 title="Вертикальный масштаб (AC, центрировано по среднему)"
                 className={`px-1.5 py-0.5 rounded cursor-pointer ${
@@ -205,7 +232,7 @@ export const EEGOscilloscope: React.FC = () => {
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                ±{range}µV
+                ±{range} мкВ
               </button>
             ))}
           </div>
@@ -214,14 +241,16 @@ export const EEGOscilloscope: React.FC = () => {
             {[1, 2, 4].map((sec) => (
               <button
                 key={sec}
+                type="button"
                 onClick={() => setTimeScale(sec)}
+                title={`Окно развёртки ${sec} с`}
                 className={`px-2 py-0.5 rounded cursor-pointer ${
                   timeScale === sec
                     ? 'bg-white/20 text-white font-medium'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                {sec}s
+                {sec} с
               </button>
             ))}
           </div>
@@ -233,7 +262,9 @@ export const EEGOscilloscope: React.FC = () => {
         {!isStreamActive && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <span className="px-3 py-1.5 rounded-lg bg-slate-950/80 border border-white/10 text-xs font-mono text-slate-400">
-              Awaiting BrainBit SignalData packets...
+              {isExternal
+                ? 'В режиме внешнего ПО (UDP/WS) сырые каналы ЭЭГ не передаются'
+                : 'Ожидание потока ЭЭГ от BrainBit…'}
             </span>
           </div>
         )}
@@ -249,19 +280,30 @@ export const EEGOscilloscope: React.FC = () => {
       </div>
 
       {isStreamActive && spectrum && (
-        <div className="mt-2.5 pt-2.5 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+        <div className="mt-2.5 pt-2.5 border-t border-white/10 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-[11px]">
           <span className="text-slate-400 font-mono">
-            Bipolar PSD (O1-T3 / O2-T4 · 1.5 Hz HPF + 50 Hz notch):
+            Биполярный спектр (O1−T3 / O2−T4 · ФВЧ 1.5 Гц + 50 Гц):
           </span>
           <div className="flex flex-wrap items-center gap-3 font-mono">
             <span className="text-amber-300">
-              θ 4-7 Hz: <strong>{spectrum.theta.toFixed(1)}%</strong>
+              θ (4–7 Гц): <strong>{spectrum.theta.toFixed(1)}%</strong>
             </span>
             <span className="text-violet-300">
-              α 8-13 Hz: <strong>{spectrum.alpha.toFixed(1)}%</strong>
+              α ({hasIaf ? `IAF ${detectedIafHz.toFixed(1)} Гц` : '8–13 Гц'}):{' '}
+              <strong>{spectrum.alpha.toFixed(1)}%</strong>
             </span>
             <span className="text-cyan-300">
-              β 14-30 Hz: <strong>{spectrum.beta.toFixed(1)}%</strong>
+              Low-β (13–21 Гц): <strong>{(lowBeta ?? spectrum.beta).toFixed(1)}%</strong>
+            </span>
+            <span
+              className={isHighEmg ? 'text-amber-200 font-semibold' : 'text-rose-300/90'}
+              title={
+                typeof emgRatio === 'number'
+                  ? `Высокая бета (мышечная активность висков) · отношение High-β/Low-β: ${emgRatio.toFixed(2)}`
+                  : 'Высокая бета (22–30 Гц, мышечная ЭМГ-активность висков)'
+              }
+            >
+              High-β / ЭМГ (22–30 Гц): <strong>{(highBeta ?? 0).toFixed(1)}%</strong>
             </span>
           </div>
         </div>

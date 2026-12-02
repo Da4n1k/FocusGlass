@@ -13,6 +13,9 @@ import {
   PauseCircle,
   ShieldBan,
   Zap,
+  SlidersHorizontal,
+  Radio,
+  Waves,
 } from 'lucide-react';
 import { useFocusStore } from '../../stores/useFocusStore';
 import { DENSE_BLUR_MIN_PX } from '../../services/overlayVisualPolicy';
@@ -63,6 +66,7 @@ export const SessionScreen: React.FC = () => {
     deviceStatus,
     telemetry,
     activeCalibration,
+    networkBridgeStatus,
     dumpStatus,
     isPaused,
     togglePause,
@@ -78,23 +82,52 @@ export const SessionScreen: React.FC = () => {
   const [isEegToolsOpen, setIsEegToolsOpen] = useState(false);
 
   const isSimulator = settings.deviceSource === 'simulator';
+  const isExternal = settings.deviceSource === 'external';
+  const isExternalListening = Boolean(
+    networkBridgeStatus?.udpActive || networkBridgeStatus?.wsActive
+  );
+  const isExternalLive =
+    isExternal &&
+    Boolean(networkBridgeStatus?.lastFrame || (networkBridgeStatus?.packetsReceived ?? 0) > 0);
   const hasSignalData =
     isSimulator ||
-    deviceStatus.connected ||
+    (settings.deviceSource === 'bluetooth' && deviceStatus.connected) ||
+    isExternalLive ||
     sessionStats.durationSeconds > 0 ||
     focusTimeline.length > 0;
 
   const currentMetric = hasSignalData ? Math.round(feedbackState.smoothedMetric) : 0;
   const isConcentration = settings.mode === 'concentration';
   const rawThreshold = settings.threshold;
+  const rawUpperThreshold = Math.max(
+    rawThreshold + 5,
+    Math.min(100, Math.round(settings.upperThreshold ?? 100))
+  );
   const effectiveThresholdExact = feedbackState.effectiveThreshold ?? settings.threshold;
   const effectiveThreshold = Math.round(effectiveThresholdExact);
+  const effectiveUpperExact =
+    feedbackState.effectiveUpperThreshold ?? settings.upperThreshold ?? 100;
+  const effectiveUpper = Math.round(effectiveUpperExact);
+  const isCorridorActive = Boolean(feedbackState.corridorActive || settings.corridorEnabled);
 
-  const isMetricTriggered = (value: number) =>
-    settings.invertReaction ? value > effectiveThresholdExact : value < effectiveThresholdExact;
+  const isMetricTriggered = (value: number) => {
+    if (isCorridorActive) {
+      const inside = value >= effectiveThresholdExact && value <= effectiveUpperExact;
+      return settings.invertReaction ? inside : !inside;
+    }
+    return settings.invertReaction
+      ? value > effectiveThresholdExact
+      : value < effectiveThresholdExact;
+  };
 
   const isBelowThreshold =
     hasSignalData && feedbackState.isContactOk && isMetricTriggered(feedbackState.smoothedMetric);
+
+  const manualControlEnabled = Boolean(settings.manualControlEnabled);
+  const manualMetricValue = Math.max(
+    0,
+    Math.min(100, Math.round(settings.manualMetricValue ?? 70))
+  );
 
   const activeOverlayMode = settings.overlayMode;
   const maxDimPct = Math.round(settings.dimmingMaxOpacity * 100);
@@ -139,16 +172,21 @@ export const SessionScreen: React.FC = () => {
   const circumference = 2 * Math.PI * gaugeRadius;
   const strokeDashoffset = circumference - (currentMetric / 100) * circumference;
 
-  // Dynamic threshold needle on circular gauge (uses effectiveThreshold)
+  // Dynamic threshold needle(s) on circular gauge (uses effectiveThreshold & effectiveUpper)
   // The gauge SVG has className="-rotate-90".
   // Inside this rotated coordinate system, 0 rad (+X) maps to visual 12 o'clock (0%).
   const thresholdAngleRad = (effectiveThresholdExact / 100) * 2 * Math.PI;
+  const upperAngleRad = (effectiveUpperExact / 100) * 2 * Math.PI;
   const needleInnerR = 76;
   const needleOuterR = 104;
   const needleX1 = (110 + needleInnerR * Math.cos(thresholdAngleRad)).toFixed(1);
   const needleY1 = (110 + needleInnerR * Math.sin(thresholdAngleRad)).toFixed(1);
   const needleX2 = (110 + needleOuterR * Math.cos(thresholdAngleRad)).toFixed(1);
   const needleY2 = (110 + needleOuterR * Math.sin(thresholdAngleRad)).toFixed(1);
+  const upperNeedleX1 = (110 + needleInnerR * Math.cos(upperAngleRad)).toFixed(1);
+  const upperNeedleY1 = (110 + needleInnerR * Math.sin(upperAngleRad)).toFixed(1);
+  const upperNeedleX2 = (110 + needleOuterR * Math.cos(upperAngleRad)).toFixed(1);
+  const upperNeedleY2 = (110 + needleOuterR * Math.sin(upperAngleRad)).toFixed(1);
 
   // Generate SVG path for 10-minute focus chart
   const chartWidth = 380;
@@ -156,23 +194,7 @@ export const SessionScreen: React.FC = () => {
   const paddingX = 10;
   const paddingY = 10;
 
-  const defaultPoints = [
-    { focus: 68, isDip: false },
-    { focus: 72, isDip: false },
-    { focus: 75, isDip: false },
-    { focus: 78, isDip: false },
-    { focus: 70, isDip: false },
-    { focus: 54, isDip: true },
-    { focus: 49, isDip: true },
-    { focus: 62, isDip: false },
-    { focus: 76, isDip: false },
-    { focus: 81, isDip: false },
-    { focus: 77, isDip: false },
-    { focus: 78, isDip: false },
-  ];
-
-  const points =
-    focusTimeline.length > 0 ? focusTimeline : isSimulator ? defaultPoints : [];
+  const points = focusTimeline;
   const stepX = (chartWidth - paddingX * 2) / Math.max(1, points.length - 1);
 
   const getCoord = (idx: number, val: number) => {
@@ -198,14 +220,30 @@ export const SessionScreen: React.FC = () => {
 
   const thresholdY =
     chartHeight - paddingY - (effectiveThresholdExact / 100) * (chartHeight - paddingY * 2);
+  const upperThresholdY =
+    chartHeight - paddingY - (effectiveUpperExact / 100) * (chartHeight - paddingY * 2);
 
   const handleThresholdChange = (val: number) => {
+    if (settings.corridorEnabled && rawUpperThreshold < val + 5) {
+      updateSettings({
+        threshold: val,
+        upperThreshold: Math.min(100, val + 5),
+      });
+      return;
+    }
     updateSettings({
       threshold: val,
     });
   };
 
-  const spectrum = telemetry?.spectrum;
+  const spectrum = telemetry?.spectrum ?? telemetry?.bandPowers;
+  const lowBetaPct = spectrum?.lowBeta;
+  const highBetaPct = spectrum?.highBeta;
+  const emgHighBetaRatio = telemetry?.emgHighBetaRatio;
+  const detectedIafHz = activeCalibration?.iafHz ?? telemetry?.iafHz;
+  const isHighEmg =
+    (typeof emgHighBetaRatio === 'number' && emgHighBetaRatio > 1.2) ||
+    (typeof highBetaPct === 'number' && highBetaPct >= 28);
 
   return (
     <div className="pt-7 px-8 pb-6 min-h-full flex flex-col justify-between gap-5 animate-in fade-in duration-200">
@@ -302,6 +340,20 @@ export const SessionScreen: React.FC = () => {
                     strokeLinecap="round"
                     style={{ transition: 'all 150ms ease-out' }}
                   />
+
+                  {/* Emerald upper corridor indicator needle */}
+                  {isCorridorActive && (
+                    <line
+                      x1={upperNeedleX1}
+                      y1={upperNeedleY1}
+                      x2={upperNeedleX2}
+                      y2={upperNeedleY2}
+                      stroke="#34D399"
+                      strokeWidth="3.2"
+                      strokeLinecap="round"
+                      style={{ transition: 'all 150ms ease-out' }}
+                    />
+                  )}
                 </svg>
 
                 {/* Centered Metric Text */}
@@ -316,12 +368,16 @@ export const SessionScreen: React.FC = () => {
                 </div>
               </div>
 
-              {/* Status Pill Badge */}
+              {/* Status Pill Badge + Corridor Badge */}
               <div className="mt-3.5 flex flex-wrap items-center justify-center gap-1.5">
                 {!hasSignalData ? (
                   <div className="flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white/[0.06] border border-white/[0.08] text-[#A3ACC2] text-[13px] font-medium">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#6E7891]" />
-                    <span>Ожидание сигнала BrainBit</span>
+                    <span>
+                      {isExternal
+                        ? 'Ожидание пакетов UDP/WS'
+                        : 'Ожидание сигнала BrainBit'}
+                    </span>
                   </div>
                 ) : !feedbackState.isContactOk ? (
                   <div className="flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#F87171]/12 border border-[#F87171]/25 text-[#FCA5A5] text-[13px] font-medium">
@@ -332,20 +388,40 @@ export const SessionScreen: React.FC = () => {
                   <div className="flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#FBBF24]/12 border border-[#FBBF24]/20 text-[#FBBF24] text-[13px] font-medium">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#FBBF24] animate-pulse" />
                     <span>
-                      {settings.invertReaction
-                        ? isConcentration
-                          ? 'Фокус выше порога'
-                          : 'Спокойствие выше порога'
-                        : isConcentration
-                          ? 'Фокус ниже порога'
-                          : 'Спокойствие ниже порога'}
+                      {isCorridorActive
+                        ? settings.invertReaction
+                          ? 'Внутри коридора (реакция)'
+                          : feedbackState.smoothedMetric > effectiveUpperExact
+                            ? 'Выше целевого коридора'
+                            : 'Ниже целевого коридора'
+                        : settings.invertReaction
+                          ? isConcentration
+                            ? 'Фокус выше порога'
+                            : 'Спокойствие выше порога'
+                          : isConcentration
+                            ? 'Фокус ниже порога'
+                            : 'Спокойствие ниже порога'}
                     </span>
                   </div>
                 ) : (
                   <div className="flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#34D399]/12 border border-[#34D399]/20 text-[#6EE7B7] text-[13px] font-medium">
                     <Check className="w-3.5 h-3.5 text-[#34D399]" />
                     <span>
-                      {isConcentration ? 'Внимание в норме' : 'Спокойствие в норме'}
+                      {isCorridorActive
+                        ? settings.invertReaction
+                          ? 'Вне коридора (норма)'
+                          : 'В целевом коридоре'
+                        : isConcentration
+                          ? 'Внимание в норме'
+                          : 'Спокойствие в норме'}
+                    </span>
+                  </div>
+                )}
+
+                {isCorridorActive && (
+                  <div className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#34D399]/10 border border-[#34D399]/30 text-[#6EE7B7] text-[11px] font-mono font-semibold">
+                    <span>
+                      [{effectiveThreshold}% — {effectiveUpper}%]
                     </span>
                   </div>
                 )}
@@ -367,7 +443,9 @@ export const SessionScreen: React.FC = () => {
                     {isConcentration ? 'Фокус за последние 10 минут' : 'Релаксация за 10 минут'}
                   </h3>
                   <p className="text-[12px] text-[#A3ACC2] mt-0.5">
-                    пунктир — ваш порог {effectiveThreshold}%
+                    {isCorridorActive
+                      ? `целевой коридор [${effectiveThreshold}% — ${effectiveUpper}%]`
+                      : `пунктир — ваш порог ${effectiveThreshold}%`}
                     {activeCalibration ? ' (калибр.)' : ''}
                   </p>
                 </div>
@@ -424,7 +502,31 @@ export const SessionScreen: React.FC = () => {
                     strokeOpacity="0.05"
                   />
 
-                  {/* Effective Threshold line */}
+                  {/* Translucent Emerald Target Corridor Band [lower..upper] */}
+                  {isCorridorActive && (
+                    <>
+                      <rect
+                        x={paddingX}
+                        y={Math.min(thresholdY, upperThresholdY)}
+                        width={chartWidth - paddingX * 2}
+                        height={Math.max(1, Math.abs(thresholdY - upperThresholdY))}
+                        fill="#34D399"
+                        fillOpacity="0.12"
+                      />
+                      <line
+                        x1={paddingX}
+                        y1={upperThresholdY}
+                        x2={chartWidth - paddingX}
+                        y2={upperThresholdY}
+                        stroke="#34D399"
+                        strokeWidth="1.2"
+                        strokeDasharray="5 5"
+                        strokeOpacity="0.7"
+                      />
+                    </>
+                  )}
+
+                  {/* Effective Lower Threshold line */}
                   <line
                     x1={paddingX}
                     y1={thresholdY}
@@ -489,7 +591,11 @@ export const SessionScreen: React.FC = () => {
                 {points.length === 0 && (
                   <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                     <span className="text-[12px] text-[#6E7891]">
-                      Ожидание данных с обруча BrainBit...
+                      {hasSignalData
+                        ? 'Сбор первых точек тренда…'
+                        : isExternal
+                          ? 'Ожидание данных внешнего ПО (UDP/WS)…'
+                          : 'Ожидание данных с обруча BrainBit…'}
                     </span>
                   </div>
                 )}
@@ -505,20 +611,28 @@ export const SessionScreen: React.FC = () => {
 
           {/* Right Stack: Threshold Slider + Notification Mode */}
           <div className="lg:col-span-4 flex flex-col justify-between p-[22px] rounded-[20px] bg-[#131A2A] border border-white/[0.06] shadow-xl">
-            {/* Threshold Section */}
+            {/* Threshold / Corridor Section */}
             <div>
-              <h3 className="text-base font-semibold text-[#EEF1F8]">Порог срабатывания</h3>
+              <h3 className="text-base font-semibold text-[#EEF1F8]">
+                {isCorridorActive ? 'Целевой коридор' : 'Порог срабатывания'}
+              </h3>
               <div className="flex items-center justify-between gap-2 mt-2.5">
                 <span className="text-[13px] text-[#A3ACC2]">
-                  {settings.invertReaction
-                    ? 'Выше порога экран реагирует'
-                    : 'Ниже порога экран тускнеет'}
+                  {isCorridorActive
+                    ? settings.invertReaction
+                      ? 'Внутри коридора экран реагирует'
+                      : 'Вне коридора экран тускнеет'
+                    : settings.invertReaction
+                      ? 'Выше порога экран реагирует'
+                      : 'Ниже порога экран тускнеет'}
                 </span>
                 <div className="flex items-baseline gap-1.5 shrink-0">
                   <span className="text-lg font-bold text-[#EEF1F8] tabular-nums">
-                    {effectiveThreshold}%
+                    {isCorridorActive
+                      ? `${effectiveThreshold}–${effectiveUpper}%`
+                      : `${effectiveThreshold}%`}
                   </span>
-                  {activeCalibration && effectiveThreshold !== rawThreshold && (
+                  {activeCalibration && !isCorridorActive && effectiveThreshold !== rawThreshold && (
                     <span className="text-[11px] font-mono text-[#6E7891]">
                       (исх. {rawThreshold}%)
                     </span>
@@ -526,23 +640,68 @@ export const SessionScreen: React.FC = () => {
                 </div>
               </div>
 
-              <div className="my-3.5">
-                <input
-                  type="range"
-                  min="10"
-                  max="95"
-                  value={rawThreshold}
-                  onChange={(e) => handleThresholdChange(Number(e.target.value))}
-                  aria-label="Порог срабатывания"
-                  className="w-full figma-slider cursor-pointer"
-                  style={{
-                    background: `linear-gradient(to right, #FF7A2F 0%, #FF7A2F ${((rawThreshold - 10) / (95 - 10)) * 100}%, #232C42 ${((rawThreshold - 10) / (95 - 10)) * 100}%, #232C42 100%)`,
-                  }}
-                />
-                <div className="flex justify-between text-[12px] text-[#A3ACC2] mt-1 font-medium">
-                  <span>мягче</span>
-                  <span>строже</span>
+              <div className="my-3.5 space-y-2.5">
+                <div>
+                  {isCorridorActive && (
+                    <div className="flex justify-between text-[11px] text-[#A3ACC2] mb-1">
+                      <span>Нижняя граница</span>
+                      <span className="font-mono text-[#EEF1F8]">{rawThreshold}%</span>
+                    </div>
+                  )}
+                  <input
+                    type="range"
+                    min="10"
+                    max="95"
+                    value={rawThreshold}
+                    onChange={(e) => handleThresholdChange(Number(e.target.value))}
+                    aria-label={isCorridorActive ? 'Нижняя граница коридора' : 'Порог срабатывания'}
+                    className="w-full figma-slider cursor-pointer"
+                    style={{
+                      background: `linear-gradient(to right, #FF7A2F 0%, #FF7A2F ${((rawThreshold - 10) / (95 - 10)) * 100}%, #232C42 ${((rawThreshold - 10) / (95 - 10)) * 100}%, #232C42 100%)`,
+                    }}
+                  />
+                  {!isCorridorActive && (
+                    <div className="flex justify-between text-[12px] text-[#A3ACC2] mt-1 font-medium">
+                      <span>мягче</span>
+                      <span>строже</span>
+                    </div>
+                  )}
                 </div>
+
+                {settings.corridorEnabled && (
+                  <div>
+                    <div className="flex justify-between text-[11px] text-[#A3ACC2] mb-1">
+                      <span>Верхняя граница</span>
+                      <span className="font-mono text-[#34D399]">{rawUpperThreshold}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={Math.min(100, rawThreshold + 5)}
+                      max={100}
+                      value={rawUpperThreshold}
+                      onChange={(e) =>
+                        updateSettings({ upperThreshold: Number(e.target.value) })
+                      }
+                      aria-label="Верхняя граница коридора"
+                      className="w-full figma-slider cursor-pointer"
+                      style={{
+                        background: `linear-gradient(to right, #34D399 0%, #34D399 ${
+                          100 - Math.min(100, rawThreshold + 5) <= 0
+                            ? 100
+                            : ((rawUpperThreshold - Math.min(100, rawThreshold + 5)) /
+                                (100 - Math.min(100, rawThreshold + 5))) *
+                              100
+                        }%, #232C42 ${
+                          100 - Math.min(100, rawThreshold + 5) <= 0
+                            ? 100
+                            : ((rawUpperThreshold - Math.min(100, rawThreshold + 5)) /
+                                (100 - Math.min(100, rawThreshold + 5))) *
+                              100
+                        }%, #232C42 100%)`,
+                      }}
+                    />
+                  </div>
+                )}
               </div>
             </div>
 
@@ -570,62 +729,189 @@ export const SessionScreen: React.FC = () => {
           </div>
         </div>
 
-        {/* Compact Simulator Presets Bar (Hotkeys 1–5, Simulator mode only) */}
+        {/* Compact Simulator Presets + Manual 0..100 Control Bar (Simulator mode only) */}
         {isSimulator && (
-          <div className="px-4 py-2.5 rounded-[16px] bg-[#131A2A] border border-white/[0.06] flex flex-wrap items-center justify-between gap-2.5">
-            <span className="text-[12.5px] font-medium text-[#A3ACC2] flex items-center gap-1.5 shrink-0">
-              <Sparkles className="w-3.5 h-3.5 text-[#FF7A2F]" />
-              <span>Пресеты симулятора:</span>
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {SIMULATOR_PRESETS.slice(0, 3).map((p) => {
-                const isSelected = activePreset === p.preset;
-                return (
-                  <button
-                    key={p.key}
-                    type="button"
-                    onClick={() => setPreset(p.preset)}
-                    className={`h-[30px] px-2.5 rounded-[9px] text-[12px] font-medium border transition-all cursor-pointer flex items-center gap-1.5 ${
-                      isSelected
-                        ? 'bg-[#FF7A2F]/20 text-[#FFB085] border-[#FF7A2F]/50 shadow-[0_0_10px_rgba(255,122,47,0.2)]'
-                        : 'bg-[#1A2236] hover:bg-[#232D46] text-[#C9D1E3] border-white/[0.07]'
-                    }`}
-                  >
-                    <kbd className="font-mono text-[11px] text-[#A3ACC2]">{p.key}</kbd>
-                    <span>{p.label}</span>
-                  </button>
-                );
-              })}
+          <div className="px-4 py-3 rounded-[16px] bg-[#131A2A] border border-white/[0.06] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <span className="text-[12.5px] font-medium text-[#A3ACC2] flex items-center gap-1.5 shrink-0">
+                <Sparkles className="w-3.5 h-3.5 text-[#FF7A2F]" />
+                <span>Пресеты симулятора:</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {SIMULATOR_PRESETS.slice(0, 3).map((p) => {
+                  const isSelected = !manualControlEnabled && activePreset === p.preset;
+                  return (
+                    <button
+                      key={p.key}
+                      type="button"
+                      onClick={() => {
+                        if (manualControlEnabled) {
+                          updateSettings({ manualControlEnabled: false });
+                        }
+                        setPreset(p.preset);
+                      }}
+                      className={`h-[30px] px-2.5 rounded-[9px] text-[12px] font-medium border transition-all cursor-pointer flex items-center gap-1.5 ${
+                        isSelected
+                          ? 'bg-[#FF7A2F]/20 text-[#FFB085] border-[#FF7A2F]/50 shadow-[0_0_10px_rgba(255,122,47,0.2)]'
+                          : 'bg-[#1A2236] hover:bg-[#232D46] text-[#C9D1E3] border-white/[0.07]'
+                      }`}
+                    >
+                      <kbd className="font-mono text-[11px] text-[#A3ACC2]">{p.key}</kbd>
+                      <span>{p.label}</span>
+                    </button>
+                  );
+                })}
 
-              <button
-                type="button"
-                onClick={injectArtifact}
-                title="Инъекция кратковременного ЭМГ/моргательного артефакта (~240 мс)"
-                className="h-[30px] px-2.5 rounded-[9px] text-[12px] font-medium border bg-[#FBBF24]/[0.1] hover:bg-[#FBBF24]/[0.18] text-[#FDE68A] border-[#FBBF24]/25 transition-all cursor-pointer flex items-center gap-1.5"
-              >
-                <kbd className="font-mono text-[11px] text-[#FBBF24]">4</kbd>
-                <span>Артефакт</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={injectArtifact}
+                  title="Инъекция кратковременного ЭМГ/моргательного артефакта (~240 мс)"
+                  className="h-[30px] px-2.5 rounded-[9px] text-[12px] font-medium border bg-[#FBBF24]/[0.1] hover:bg-[#FBBF24]/[0.18] text-[#FDE68A] border-[#FBBF24]/25 transition-all cursor-pointer flex items-center gap-1.5"
+                >
+                  <kbd className="font-mono text-[11px] text-[#FBBF24]">4</kbd>
+                  <span>Артефакт</span>
+                </button>
 
-              {SIMULATOR_PRESETS.slice(3).map((p) => {
-                const isSelected = activePreset === p.preset;
-                return (
-                  <button
-                    key={p.key}
-                    type="button"
-                    onClick={() => setPreset(p.preset)}
-                    className={`h-[30px] px-2.5 rounded-[9px] text-[12px] font-medium border transition-all cursor-pointer flex items-center gap-1.5 ${
-                      isSelected
-                        ? 'bg-[#34D399]/20 text-[#6EE7B7] border-[#34D399]/50 shadow-[0_0_10px_rgba(52,211,153,0.2)]'
-                        : 'bg-[#1A2236] hover:bg-[#232D46] text-[#C9D1E3] border-white/[0.07]'
-                    }`}
-                  >
-                    <kbd className="font-mono text-[11px] text-[#A3ACC2]">{p.key}</kbd>
-                    <span>{p.label}</span>
-                  </button>
-                );
-              })}
+                {SIMULATOR_PRESETS.slice(3).map((p) => {
+                  const isSelected = !manualControlEnabled && activePreset === p.preset;
+                  return (
+                    <button
+                      key={p.key}
+                      type="button"
+                      onClick={() => {
+                        if (manualControlEnabled) {
+                          updateSettings({ manualControlEnabled: false });
+                        }
+                        setPreset(p.preset);
+                      }}
+                      className={`h-[30px] px-2.5 rounded-[9px] text-[12px] font-medium border transition-all cursor-pointer flex items-center gap-1.5 ${
+                        isSelected
+                          ? 'bg-[#34D399]/20 text-[#6EE7B7] border-[#34D399]/50 shadow-[0_0_10px_rgba(52,211,153,0.2)]'
+                          : 'bg-[#1A2236] hover:bg-[#232D46] text-[#C9D1E3] border-white/[0.07]'
+                      }`}
+                    >
+                      <kbd className="font-mono text-[11px] text-[#A3ACC2]">{p.key}</kbd>
+                      <span>{p.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+
+            {/* Continuous Manual 0..100 Slider for Smooth Demo Testing */}
+            <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={manualControlEnabled}
+                  aria-label="Ручной регулятор (0..100)"
+                  onClick={() =>
+                    updateSettings({ manualControlEnabled: !manualControlEnabled })
+                  }
+                  className={`w-[38px] h-[22px] rounded-full transition-colors relative shrink-0 cursor-pointer ${
+                    manualControlEnabled ? 'bg-[#FF7A2F]' : 'bg-[#2A3350]'
+                  }`}
+                >
+                  <span
+                    className={`block w-[16px] h-[16px] rounded-full transition-all duration-200 absolute top-[3px] ${
+                      manualControlEnabled ? 'left-[19px] bg-white' : 'left-[3px] bg-[#C9D1E3]'
+                    }`}
+                  />
+                </button>
+                <span className="text-[12.5px] font-medium text-[#EEF1F8] flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  <span>Ручной регулятор (0..100)</span>
+                </span>
+                <span className="hidden md:inline text-[11px] text-[#6E7891]">
+                  плавный тест затемнения, блюра и коридора без обруча
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3 flex-1 sm:flex-none min-w-[200px]">
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={manualMetricValue}
+                  onChange={(e) =>
+                    updateSettings({
+                      manualControlEnabled: true,
+                      manualMetricValue: Number(e.target.value),
+                    })
+                  }
+                  aria-label="Значение ручного регулятора"
+                  className="figma-slider flex-1 sm:w-[210px] cursor-pointer"
+                  style={{
+                    background: `linear-gradient(to right, ${
+                      manualControlEnabled ? '#38BDF8' : '#6E7891'
+                    } 0%, ${
+                      manualControlEnabled ? '#38BDF8' : '#6E7891'
+                    } ${manualMetricValue}%, #232C42 ${manualMetricValue}%, #232C42 100%)`,
+                  }}
+                />
+                <span
+                  className={`text-[13px] font-mono font-bold tabular-nums w-11 text-right ${
+                    manualControlEnabled ? 'text-[#38BDF8]' : 'text-[#6E7891]'
+                  }`}
+                >
+                  {manualMetricValue}%
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Compact External Network Bridge Live Badge (External mode only) */}
+        {isExternal && (
+          <div className="px-4 py-2.5 rounded-[16px] bg-[#131A2A] border border-[#38BDF8]/25 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#EEF1F8]">
+                <Radio
+                  className={`w-3.5 h-3.5 ${
+                    isExternalListening ? 'text-[#34D399]' : 'text-[#6E7891]'
+                  }`}
+                />
+                <span>Внешнее ПО · UDP/WS</span>
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full font-mono text-[11px] ${
+                  isExternalListening
+                    ? 'bg-[#34D399]/15 text-[#6EE7B7]'
+                    : 'bg-white/[0.06] text-[#A3ACC2]'
+                }`}
+              >
+                {isExternalListening
+                  ? `UDP:${networkBridgeStatus?.udpPort ?? 17890} / WS:${networkBridgeStatus?.wsPort ?? 17891}`
+                  : 'мост выключен'}
+              </span>
+              {networkBridgeStatus?.lastFrame ? (
+                <span className="px-2 py-0.5 rounded-lg bg-[#0E1322] border border-white/[0.07] font-mono text-[11px] text-[#C9D1E3]">
+                  коридор [{Math.round(networkBridgeStatus.lastFrame.lowerBound)}%–
+                  {Math.round(networkBridgeStatus.lastFrame.upperBound)}%] · тек.{' '}
+                  <strong className="text-[#34D399]">
+                    {networkBridgeStatus.lastFrame.currentValue.toFixed(0)}%
+                  </strong>
+                </span>
+              ) : (
+                <span className="text-[11px] text-[#6E7891]">ожидание пакетов…</span>
+              )}
+              <span className="font-mono text-[11px] text-[#A3ACC2]">
+                Пакетов:{' '}
+                <strong className="text-[#EEF1F8]">
+                  {(networkBridgeStatus?.packetsReceived ?? 0).toLocaleString('ru-RU')}
+                </strong>
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveNav('device')}
+              className="px-2.5 py-1 rounded-lg bg-[#1A2236] hover:bg-[#232D46] border border-white/[0.08] text-[11.5px] font-medium text-[#BAE6FD] transition-colors cursor-pointer"
+            >
+              Настроить мост
+            </button>
           </div>
         )}
 
@@ -728,23 +1014,49 @@ export const SessionScreen: React.FC = () => {
                   ЭЭГ-монитор и запись дампа (250 Гц)
                 </div>
                 <div className="text-[12px] text-[#A3ACC2] mt-0.5 truncate">
-                  Осциллограф 4 каналов (60 FPS, спектр θ/α/β) и потоковая запись CSV-дампа
+                  Осциллограф 4 каналов (60 FPS, θ / α / Low-β / High-β ЭМГ) и запись CSV-дампа
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               {dumpStatus.recording && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#F87171]/15 border border-[#F87171]/35 text-[#FCA5A5] text-[11px] font-mono font-semibold">
                   <span className="w-1.5 h-1.5 rounded-full bg-[#F87171] animate-pulse" />
-                  REC · {formatTime(dumpStatus.durationSeconds)}
+                  ЗАПИСЬ · {formatTime(dumpStatus.durationSeconds)}
+                </span>
+              )}
+              {typeof detectedIafHz === 'number' && Number.isFinite(detectedIafHz) && (
+                <span
+                  title="Индивидуальная альфа-частота (IAF)"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#A78BFA]/15 border border-[#A78BFA]/30 text-[#DDD6FE] text-[11px] font-mono font-semibold"
+                >
+                  <Waves className="w-3 h-3 text-[#A78BFA]" />
+                  <span>IAF {detectedIafHz.toFixed(1)} Гц</span>
+                </span>
+              )}
+              {hasSignalData && (typeof highBetaPct === 'number' || typeof emgHighBetaRatio === 'number') && (
+                <span
+                  title="High-β (22–30 Гц, мышечная ЭМГ-активность висков) отделена от когнитивной Low-β (13–21 Гц)"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-mono font-semibold ${
+                    isHighEmg
+                      ? 'bg-[#F59E0B]/15 border-[#F59E0B]/35 text-[#FDE68A]'
+                      : 'bg-[#0B0F1A]/80 border-white/[0.08] text-[#C9D1E3]'
+                  }`}
+                >
+                  <span>High-β ЭМГ</span>
+                  {typeof highBetaPct === 'number' && <span>{highBetaPct.toFixed(0)}%</span>}
                 </span>
               )}
               {hasSignalData && spectrum && (
                 <span className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0B0F1A]/80 border border-white/[0.07] text-[11px] font-mono text-[#A3ACC2]">
                   <span className="text-[#FBBF24]">θ {spectrum.theta.toFixed(0)}%</span>
                   <span className="text-[#A78BFA]">α {spectrum.alpha.toFixed(0)}%</span>
-                  <span className="text-[#38BDF8]">β {spectrum.beta.toFixed(0)}%</span>
+                  <span className="text-[#38BDF8]">
+                    {typeof lowBetaPct === 'number'
+                      ? `Low-β ${lowBetaPct.toFixed(0)}%`
+                      : `β ${spectrum.beta.toFixed(0)}%`}
+                  </span>
                 </span>
               )}
               <ChevronDown
