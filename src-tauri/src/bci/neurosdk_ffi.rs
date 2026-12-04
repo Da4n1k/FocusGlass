@@ -347,10 +347,13 @@ pub struct NeuroSdkApi {
     pub remove_signal_data_callback_brainbit: FnRemoveListener,
     pub add_resist_callback_brainbit: FnAddBrainBitResistCallback,
     pub remove_resist_callback_brainbit: FnRemoveListener,
-    pub add_signal_data_callback_headband: FnAddHeadbandSignalCallback,
-    pub remove_signal_data_callback_headband: FnRemoveListener,
-    pub add_resist_callback_headband: FnAddHeadbandResistCallback,
-    pub remove_resist_callback_headband: FnRemoveListener,
+    // Headband-колбэки есть не во всех сборках SDK: Linux-библиотека
+    // (libneurosdk2.so) их не экспортирует, поэтому они опциональны. Отсутствие
+    // не мешает работе с BrainBit / BrainBit Black / BrainBit 2.
+    pub add_signal_data_callback_headband: Option<FnAddHeadbandSignalCallback>,
+    pub remove_signal_data_callback_headband: Option<FnRemoveListener>,
+    pub add_resist_callback_headband: Option<FnAddHeadbandResistCallback>,
+    pub remove_resist_callback_headband: Option<FnRemoveListener>,
     pub read_supported_channels_brainbit2: FnReadSupportedChannelsBrainBit2,
     pub add_signal_callback_brainbit2: FnAddBrainBit2SignalCallback,
     pub remove_signal_callback_brainbit2: FnRemoveListener,
@@ -363,6 +366,13 @@ unsafe fn load_symbol<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> 
     let sym = unsafe { lib.get::<T>(name) }
         .map_err(|e| format!("missing symbol {}: {e}", String::from_utf8_lossy(name)))?;
     Ok(*sym)
+}
+
+/// Как `load_symbol`, но отсутствие символа — не ошибка, а `None`.
+/// Для функций, которых нет в части сборок SDK (напр. Headband на Linux).
+unsafe fn load_optional_symbol<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
+    assert_eq!(size_of::<T>(), size_of::<*const ()>());
+    unsafe { lib.get::<T>(name) }.ok().map(|sym| *sym)
 }
 
 fn platform_library_names() -> &'static [&'static str] {
@@ -517,19 +527,22 @@ impl NeuroSdkApi {
                     &lib,
                     b"removeResistCallbackBrainBit\0",
                 )?,
-                add_signal_data_callback_headband: load_symbol(
+                add_signal_data_callback_headband: load_optional_symbol(
                     &lib,
                     b"addSignalDataCallbackHeadband\0",
-                )?,
-                remove_signal_data_callback_headband: load_symbol(
+                ),
+                remove_signal_data_callback_headband: load_optional_symbol(
                     &lib,
                     b"removeSignalDataCallbackHeadband\0",
-                )?,
-                add_resist_callback_headband: load_symbol(&lib, b"addResistCallbackHeadband\0")?,
-                remove_resist_callback_headband: load_symbol(
+                ),
+                add_resist_callback_headband: load_optional_symbol(
+                    &lib,
+                    b"addResistCallbackHeadband\0",
+                ),
+                remove_resist_callback_headband: load_optional_symbol(
                     &lib,
                     b"removeResistCallbackHeadband\0",
-                )?,
+                ),
                 read_supported_channels_brainbit2: load_symbol(
                     &lib,
                     b"readSupportedChannelsBrainBit2\0",

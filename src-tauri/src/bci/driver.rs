@@ -404,11 +404,15 @@ impl ActiveSession {
                     }
                 }
                 FamilyListeners::Headband { signal, resist } => {
-                    if !signal.is_null() {
-                        (api.remove_signal_data_callback_headband)(signal);
+                    if let Some(remove) = api.remove_signal_data_callback_headband {
+                        if !signal.is_null() {
+                            remove(signal);
+                        }
                     }
-                    if !resist.is_null() {
-                        (api.remove_resist_callback_headband)(resist);
+                    if let Some(remove) = api.remove_resist_callback_headband {
+                        if !resist.is_null() {
+                            remove(resist);
+                        }
                     }
                 }
                 FamilyListeners::BrainBit2 { signal, resist } => {
@@ -864,33 +868,30 @@ fn register_family_callbacks(
 ) -> AppResult<FamilyListeners> {
     let mut status = OpStatus::default();
     if family == SENSOR_LE_HEADBAND {
-        let mut signal: ListenerHandle = std::ptr::null_mut();
-        let mut resist: ListenerHandle = std::ptr::null_mut();
-        let ok_sig = unsafe {
-            (api.add_signal_data_callback_headband)(
-                sensor,
-                on_hb_signal_callback,
-                &mut signal,
-                user_data,
-                &mut status,
+        // Headband-символы есть не во всех сборках SDK (нет в Linux libneurosdk2.so).
+        let unsupported = || {
+            AppError::Bci(
+                "Headband не поддерживается этой сборкой NeuroSDK2 (отсутствуют символы *Headband)."
+                    .to_string(),
             )
         };
+        let add_signal = api.add_signal_data_callback_headband.ok_or_else(unsupported)?;
+        let add_resist = api.add_resist_callback_headband.ok_or_else(unsupported)?;
+        let mut signal: ListenerHandle = std::ptr::null_mut();
+        let mut resist: ListenerHandle = std::ptr::null_mut();
+        let ok_sig =
+            unsafe { add_signal(sensor, on_hb_signal_callback, &mut signal, user_data, &mut status) };
         if ok_sig == 0 || status.success == 0 {
             status.check("addSignalDataCallbackHeadband")?;
         }
-        let ok_res = unsafe {
-            (api.add_resist_callback_headband)(
-                sensor,
-                on_hb_resist_callback,
-                &mut resist,
-                user_data,
-                &mut status,
-            )
-        };
+        let ok_res =
+            unsafe { add_resist(sensor, on_hb_resist_callback, &mut resist, user_data, &mut status) };
         if ok_res == 0 || status.success == 0 {
             unsafe {
                 if !signal.is_null() {
-                    (api.remove_signal_data_callback_headband)(signal);
+                    if let Some(remove) = api.remove_signal_data_callback_headband {
+                        remove(signal);
+                    }
                 }
             }
             status.check("addResistCallbackHeadband")?;
