@@ -241,9 +241,25 @@ FocusGlass/
 │       └── useFocusStore.ts          # Zustand-хранилище: телеметрия, настройки, сессии, окна
 │
 ├── scripts/
-│   ├── fetch-neurosdk2.ps1           # Скачивание neurosdk2-x64.dll в gitignored src-tauri/vendor/
+│   ├── fetch-neurosdk2.ps1           # Скачивание neurosdk2-x64.dll в gitignored src-tauri/vendor/ (Windows)
+│   ├── fetch-neurosdk2-linux.sh      # Скачивание libneurosdk2.so в src-tauri/vendor/ (Linux, --deps для зависимостей)
 │   ├── sync-build-artifacts.mjs      # Авто-копирование EXE/DLL/NSIS setup в ..\FocusGlass-build (Windows)
 │   └── windows/build.ps1             # Скрипт сборки Windows EXE + NSIS
+│
+├── tools/
+│   └── linux-bci-probe/              # Автономная Linux GUI-демка (egui) для проверки BrainBit BLE и потока данных;
+│                                     # без Tauri/оверлея, переиспользует neurosdk_ffi.rs через #[path].
+│                                     # Флаг --stream: headless-режим, печатает NDJSON отсчётов в stdout
+│
+├── server/                          # Автономный Pulse Server (Python stdlib): TCP-ингест NDJSON + веб-график
+│   ├── pulse_server.py              # TCP-приём + HTTP/JSON API + SQLite; публичное чтение, запись под --token
+│   ├── static/                      # index.html + app.js — canvas-график (индексы/сырьё), диапазон, аннотации
+│   ├── feed_sim.py                  # синтетический фидер для теста без железа
+│   └── deploy/                      # nginx/Angie (/brainbit) и systemd-юнит сервера
+│
+├── client/                          # Клиент на ноуте
+│   ├── pulse_agent.py               # кэш в файл + доставка на сервер по TCP + индикатор swaybar/waybar
+│   └── pulse-agent.service          # systemd --user: linux-bci-probe --stream | pulse_agent.py run
 │
 ├── src-tauri/                        # Бэкенд на Rust (Tauri v2, edition 2024)
 │   ├── Cargo.toml                    # tauri, thiserror, crossbeam-channel, libloading, rusqlite, windows / gtk

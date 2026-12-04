@@ -74,3 +74,64 @@ Wayland-приложений. Не включайте click-through, пока н
 Резервный layer-shell-бэкенд: [возможности и ограничения](LINUX_BLUR.md).
 Не устанавливайте глобально `GDK_BACKEND` или переменные отключения ускорения
 WebKit без конкретной воспроизводимой проблемы.
+
+## Sway и другие тайловые Wayland-композиторы
+
+Под Sway/Hyprland/river действует всё, что сказано выше про Wayland, плюс
+специфика тайловых WM: оверлей-окна `overlay-*` — обычные toplevel и **не**
+используют протокол `wlr-layer-shell` (Tauri/wry его не поддерживает). Поэтому:
+
+- Sway по умолчанию **тайлит** новые окна — полноэкранный прозрачный слой
+  «поверх всего» без правил не получится; окно встанет плиткой в раскладку.
+- `always-on-top` и глобальный `Ctrl+Shift+G` на Wayland композитором не
+  гарантируются (хоткей идёт через XWayland и не перехватывает нативные
+  Wayland-окна).
+- **Не включайте click-through**, пока не убедитесь, что возврат управления
+  работает в вашем окружении, иначе можно остаться без способа вернуть фокус.
+
+Если всё же нужен полноэкранный оверлей под Sway, пропишите правила композитора,
+например в `~/.config/sway/config`:
+
+```
+for_window [app_id="focusglass"] floating enable, fullscreen enable
+```
+
+Для демонстрации БОС под Sway надёжнее использовать внутристраничный режим
+(`npm run dev` в браузере) или окно панели с плавающим `FocusBarHUD`.
+
+## Bluetooth / BrainBit на Linux
+
+BLE-слой FocusGlass — это динамически загружаемая библиотека **NeuroSDK2**.
+Загрузчик (`src-tauri/src/bci/neurosdk_ffi.rs`) на Linux ищет `libneurosdk2.so`;
+скрипт `scripts/fetch-neurosdk2.ps1` скачивает **только** Windows-DLL, поэтому для
+Linux библиотеку нужно получить отдельно.
+
+У BrainBit есть официальная Linux-сборка (x86_64, Astra Linux CE / Ubuntu 24.04,
+репозиторий `BrainbitLLC/linux_neurosdk2`). Скачать в `src-tauri/vendor/`:
+
+```bash
+scripts/fetch-neurosdk2-linux.sh          # только libneurosdk2.so
+scripts/fetch-neurosdk2-linux.sh --deps   # + зависимости (libc++, libffi.so.6 …)
+```
+
+Библиотека зависит от `libc++`/`libffi.so.6`, которых в типичном дистрибутиве нет.
+Если загрузка SDK падает на отсутствующем символе/`.so` — скачайте зависимости и
+добавьте их в путь: `export LD_LIBRARY_PATH="$PWD/src-tauri/vendor/neurosdk2-deps:$LD_LIBRARY_PATH"`.
+Явный путь: `export NEUROSDK2_LIB_PATH=/abs/path/to/libneurosdk2.so`.
+
+Без этой библиотеки BLE-источник недоступен, но симулятор (`npm run dev`,
+клавиши 1–5) работает без каких-либо нативных зависимостей.
+
+### Быстрая проверка BLE и потока данных
+
+Для изолированной проверки «связь поднимается / данные идут» на Linux есть
+отдельная минимальная GUI-демка **без** оверлей-архитектуры:
+
+```bash
+cd tools/linux-bci-probe
+cargo run --release
+```
+
+Она сканирует эфир, подключается к ободку, показывает сырые T3/T4/O1/O2,
+сопротивление электродов и фактическую частоту потока (≈250 Гц).
+Подробности — `tools/linux-bci-probe/README.md`.
