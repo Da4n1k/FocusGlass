@@ -200,6 +200,7 @@ test('History Navigation & Formatting: opening middle historical record compares
 
   useFocusStore.getState().openSessionSummary(middle);
   assert.strictEqual(useFocusStore.getState().activeNav, 'summary');
+  assert.strictEqual(useFocusStore.getState().summarySource, 'history');
   assert.strictEqual(useFocusStore.getState().lastCompletedSession?.id, 'middle');
 
   // Switching from opened summary to 'session' resets session cleanly instead of continuing old progress
@@ -224,6 +225,7 @@ test('History Navigation & Formatting: opening middle historical record compares
   useFocusStore.getState().finishSession();
   assert.strictEqual(useFocusStore.getState().isSessionEnded, true);
   assert.strictEqual(useFocusStore.getState().activeNav, 'summary');
+  assert.strictEqual(useFocusStore.getState().summarySource, 'completed');
   useFocusStore.getState().setActiveNav('history');
   simulationEngine.stepSamples(100);
   assert.strictEqual(useFocusStore.getState().sessionStats.durationSeconds, 0);

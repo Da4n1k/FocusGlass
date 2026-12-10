@@ -8,13 +8,39 @@ import {
   getFocusDeltaSummary,
 } from '../../services/sessionSummaryMetrics';
 import {
+  computeSessionDiagnostics,
+  computeSessionRecordDiagnostics,
+  formatDiagnosticDurationRu,
+  getDiagnosticLabelsRu,
+  isCorridorSessionRecord,
+} from '../../services/sessionAnalytics';
+import {
   buildFallbackTimelineForRecord,
   formatSummaryDateRangeRu,
 } from '../../services/sessionHistoryMetrics';
 
+const DEMO_BASE_TS = Date.UTC(2026, 11, 10, 10, 40, 0);
+const DEMO_SUMMARY_POINTS: FocusTimelinePoint[] = [
+  { focus: 68, isDip: false, timestamp: DEMO_BASE_TS + 0 * 240_000, time: '13:40' },
+  { focus: 72, isDip: false, timestamp: DEMO_BASE_TS + 1 * 240_000, time: '13:44' },
+  { focus: 77, isDip: false, timestamp: DEMO_BASE_TS + 2 * 240_000, time: '13:48' },
+  { focus: 70, isDip: false, timestamp: DEMO_BASE_TS + 3 * 240_000, time: '13:52' },
+  { focus: 48, isDip: true, timestamp: DEMO_BASE_TS + 4 * 240_000, time: '13:56' },
+  { focus: 42, isDip: true, timestamp: DEMO_BASE_TS + 5 * 240_000, time: '14:00' },
+  { focus: 66, isDip: false, timestamp: DEMO_BASE_TS + 6 * 240_000, time: '14:04' },
+  { focus: 79, isDip: false, timestamp: DEMO_BASE_TS + 7 * 240_000, time: '14:08' },
+  { focus: 75, isDip: false, timestamp: DEMO_BASE_TS + 8 * 240_000, time: '14:12' },
+  { focus: 47, isDip: true, timestamp: DEMO_BASE_TS + 9 * 240_000, time: '14:16' },
+  { focus: 72, isDip: false, timestamp: DEMO_BASE_TS + 10 * 240_000, time: '14:20' },
+  { focus: 78, isDip: false, timestamp: DEMO_BASE_TS + 11 * 240_000, time: '14:24' },
+  { focus: 74, isDip: false, timestamp: DEMO_BASE_TS + 12 * 240_000, time: '14:28' },
+  { focus: 77, isDip: false, timestamp: DEMO_BASE_TS + 13 * 240_000, time: '14:32' },
+];
+
 export const SessionSummaryScreen: React.FC = () => {
   const {
     lastCompletedSession,
+    summarySource,
     sessionHistory,
     sessionStats,
     focusTimeline,
@@ -38,7 +64,12 @@ export const SessionSummaryScreen: React.FC = () => {
     averageFocusScore: 69,
   };
 
-  const durationMins = Math.max(1, Math.round(record.durationSeconds / 60));
+  const isHistoryDetail = Boolean(lastCompletedSession) && summarySource === 'history';
+  const roundedDurationSec = Math.round(record.durationSeconds);
+  const durationLabel =
+    record.durationSeconds > 0 && roundedDurationSec < 60
+      ? `${Math.max(1, roundedDurationSec)} с`
+      : `${Math.max(1, Math.round(record.durationSeconds / 60))} мин`;
   const inFocusPct =
     record.durationSeconds > 0
       ? computeInFocusPct(record.timeInFocusSeconds, record.durationSeconds)
@@ -68,6 +99,15 @@ export const SessionSummaryScreen: React.FC = () => {
   );
 
   const activeThreshold = record.threshold ?? settings.threshold;
+  const isCorridor = React.useMemo(() => isCorridorSessionRecord(record), [record]);
+  const explicitUpperThreshold =
+    record.corridorEnabled && record.upperThreshold !== undefined
+      ? record.upperThreshold
+      : undefined;
+  const labels = React.useMemo(
+    () => getDiagnosticLabelsRu(record.mode, isCorridor),
+    [record.mode, isCorridor]
+  );
 
   // Header Time Range string (СЕГОДНЯ / ВЧЕРА / ДД МЕСЯЦА · HH:MM–HH:MM)
   const timeRangeStr = React.useMemo(
@@ -89,23 +129,74 @@ export const SessionSummaryScreen: React.FC = () => {
       return focusTimeline;
     }
 
-    return [
-      { focus: 68, isDip: false, timestamp: 0, time: '13:40' },
-      { focus: 72, isDip: false, timestamp: 0, time: '13:44' },
-      { focus: 77, isDip: false, timestamp: 0, time: '13:48' },
-      { focus: 70, isDip: false, timestamp: 0, time: '13:52' },
-      { focus: 48, isDip: true, timestamp: 0, time: '13:56' },
-      { focus: 42, isDip: true, timestamp: 0, time: '14:00' },
-      { focus: 66, isDip: false, timestamp: 0, time: '14:04' },
-      { focus: 79, isDip: false, timestamp: 0, time: '14:08' },
-      { focus: 75, isDip: false, timestamp: 0, time: '14:12' },
-      { focus: 47, isDip: true, timestamp: 0, time: '14:16' },
-      { focus: 72, isDip: false, timestamp: 0, time: '14:20' },
-      { focus: 78, isDip: false, timestamp: 0, time: '14:24' },
-      { focus: 74, isDip: false, timestamp: 0, time: '14:28' },
-      { focus: 77, isDip: false, timestamp: 0, time: '14:32' },
-    ];
+    return DEMO_SUMMARY_POINTS;
   }, [record, lastCompletedSession, focusTimeline, activeThreshold]);
+
+  // Diagnostics computed strictly from real timeline data (never from synthetic fallback curves)
+  const isLegacyWithoutTimeline = Boolean(lastCompletedSession) && record.timeline === undefined;
+  const diagnostics = React.useMemo(() => {
+    if (lastCompletedSession) {
+      return computeSessionRecordDiagnostics(record);
+    }
+    const sourcePoints = focusTimeline.length >= 2 ? focusTimeline : DEMO_SUMMARY_POINTS;
+    return computeSessionDiagnostics(sourcePoints, {
+      threshold: activeThreshold,
+      mode: record.mode,
+      respectRecordedDip: true,
+    });
+  }, [lastCompletedSession, record, focusTimeline, activeThreshold]);
+
+  const streakValueLabel = diagnostics.hasTimelineData
+    ? formatDiagnosticDurationRu(diagnostics.longestFocusStreakSec)
+    : isLegacyWithoutTimeline
+      ? '—'
+      : '0 с';
+
+  const isInverted = Boolean(record.invertReaction);
+  const streakSubLabel = diagnostics.hasTimelineData
+    ? isInverted
+      ? explicitUpperThreshold !== undefined
+        ? `непрерывно вне коридора ${activeThreshold}–${explicitUpperThreshold}%`
+        : isCorridor
+          ? 'непрерывно вне коридора'
+          : `непрерывно не выше ${activeThreshold}%`
+      : explicitUpperThreshold !== undefined
+        ? `непрерывно в коридоре ${activeThreshold}–${explicitUpperThreshold}%`
+        : isCorridor
+          ? 'непрерывно в целевом коридоре'
+          : `непрерывно выше ${activeThreshold}%`
+    : 'нет данных таймлайна';
+
+  const peakSubInfo = React.useMemo(() => {
+    if (!diagnostics.hasTimelineData) {
+      return {
+        text: isLegacyWithoutTimeline ? 'длительность не записана' : 'нет данных таймлайна',
+        toneClass: 'text-[#6E7891]',
+      };
+    }
+    if (diagnostics.isPeakFleeting) {
+      return {
+        text: 'кратковременный всплеск',
+        toneClass: 'text-[#FBBF24]',
+      };
+    }
+    if (diagnostics.isPeakSustained) {
+      return {
+        text: 'устойчивое удержание',
+        toneClass: 'text-[#6EE7B7]',
+      };
+    }
+    if (diagnostics.peakDurationSec > 0) {
+      return {
+        text: `удержание в зоне ≥${diagnostics.peakBandLower}%`,
+        toneClass: 'text-[#6E7891]',
+      };
+    }
+    return {
+      text: 'разовый отсчёт',
+      toneClass: 'text-[#6E7891]',
+    };
+  }, [diagnostics, isLegacyWithoutTimeline]);
 
   // 5 Timestamps under chart
   const timeLabels = React.useMemo(() => {
@@ -151,10 +242,14 @@ export const SessionSummaryScreen: React.FC = () => {
       : '';
   const thresholdY =
     chartHeight - paddingY - (activeThreshold / 100) * (chartHeight - paddingY * 2);
+  const upperThresholdY =
+    explicitUpperThreshold !== undefined
+      ? chartHeight - paddingY - (explicitUpperThreshold / 100) * (chartHeight - paddingY * 2)
+      : null;
 
   const sessionInsight = React.useMemo(
-    () => buildSessionInsightRu(record, points),
-    [record, points]
+    () => buildSessionInsightRu(record, points, diagnostics),
+    [record, points, diagnostics]
   );
 
   return (
@@ -167,10 +262,14 @@ export const SessionSummaryScreen: React.FC = () => {
               {timeRangeStr}
             </span>
             <h1 className="text-[28px] font-bold tracking-[-0.42px] text-[#EEF1F8] leading-[36px] mt-[6px]">
-              Сессия завершена
+              {isHistoryDetail ? 'Итоги сессии' : 'Сессия завершена'}
             </h1>
             <p className="text-[15px] font-normal text-[#A3ACC2] leading-[22px] mt-[4px]">
-              Хорошая работа! Вот как менялось ваше внимание.
+              {isHistoryDetail
+                ? `Выжимка и динамика показателя «${labels.metricName}» за выбранную сессию.`
+                : record.mode === 'relaxation'
+                  ? 'Хорошая работа! Вот как менялось ваше спокойствие.'
+                  : 'Хорошая работа! Вот как менялось ваше внимание.'}
             </p>
           </div>
 
@@ -198,8 +297,8 @@ export const SessionSummaryScreen: React.FC = () => {
           </button>
         </div>
 
-        {/* 2. Top 4 Metric Cards (w-full responsive, 2 cols narrow -> 4 cols wide) */}
-        <div className="w-full grid grid-cols-2 lg:grid-cols-4 gap-4 mt-5">
+        {/* 2. Summary & Diagnostic Metric Cards (2 cols narrow -> 3x2 grid wide) */}
+        <div className="w-full grid grid-cols-2 lg:grid-cols-3 gap-4 mt-5">
           {/* Card 1: Длительность */}
           <div className="h-[101px] rounded-[18px] bg-[#131A2A] border border-white/[0.06] px-[18px] py-[16px] flex items-center gap-[14px] min-w-0">
             <svg className="w-5 h-5 text-[#A3ACC2] shrink-0" viewBox="0 0 20 20" fill="none">
@@ -208,11 +307,13 @@ export const SessionSummaryScreen: React.FC = () => {
             </svg>
             <div className="flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden">
               <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">Длительность</span>
-              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap">{durationMins} мин</span>
+              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap tabular-nums">
+                {durationLabel}
+              </span>
             </div>
           </div>
 
-          {/* Card 2: Время в фокусе */}
+          {/* Card 2: Время в фокусе / спокойствии */}
           <div className="h-[101px] rounded-[18px] bg-[#131A2A] border border-white/[0.06] px-[18px] py-[16px] flex items-center gap-[14px] min-w-0">
             <svg className="w-5 h-5 text-[#FF7A2F] shrink-0" viewBox="0 0 20 20" fill="none">
               <circle cx="10" cy="10" r="7.5" stroke="currentColor" strokeWidth="1.5" />
@@ -220,9 +321,15 @@ export const SessionSummaryScreen: React.FC = () => {
               <circle cx="10" cy="10" r="1" fill="currentColor" />
             </svg>
             <div className="flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden">
-              <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">Время в фокусе</span>
-              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap">{inFocusPct}%</span>
-              <span className={`text-[12px] font-normal ${focusDeltaColorClass} leading-[15px] pt-[2px] truncate max-w-full`}>{focusDelta.text}</span>
+              <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">
+                {labels.inTargetLabel}
+              </span>
+              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap tabular-nums">
+                {inFocusPct}%
+              </span>
+              <span className={`text-[12px] font-normal ${focusDeltaColorClass} leading-[15px] pt-[2px] truncate max-w-full`}>
+                {focusDelta.text}
+              </span>
             </div>
           </div>
 
@@ -235,21 +342,102 @@ export const SessionSummaryScreen: React.FC = () => {
             </svg>
             <div className="flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden">
               <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">Отвлечения</span>
-              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap">{record.distractionEventsCount}</span>
-              <span className="text-[12px] font-normal text-[#6E7891] leading-[15px] pt-[2px] truncate max-w-full">{distractionIntervalLabel}</span>
+              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap tabular-nums">
+                {record.distractionEventsCount}
+              </span>
+              <span className="text-[12px] font-normal text-[#6E7891] leading-[15px] pt-[2px] truncate max-w-full">
+                {distractionIntervalLabel}
+              </span>
             </div>
           </div>
 
-          {/* Card 4: Средний фокус */}
+          {/* Card 4: Средний фокус / спокойствие */}
           <div className="h-[101px] rounded-[18px] bg-[#131A2A] border border-white/[0.06] px-[18px] py-[16px] flex items-center gap-[14px] min-w-0">
             <svg className="w-5 h-5 text-[#A3ACC2] shrink-0" viewBox="0 0 20 20" fill="none">
               <path d="M 2.5 2.5 V 17.5 H 17.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
               <path d="M 5.83 12.5 L 9.17 9.17 L 11.67 11.67 L 16.67 5.83" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
             <div className="flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden">
-              <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">Средний фокус</span>
-              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap">
+              <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">
+                {labels.averageLabel}
+              </span>
+              <span className="text-[28px] font-bold text-[#EEF1F8] leading-[34px] font-sans tracking-tight whitespace-nowrap tabular-nums">
                 {Math.round(record.averageFocusScore)}%
+              </span>
+            </div>
+          </div>
+
+          {/* Card 5: Макс. серия в фокусе / спокойствии / норме */}
+          <div className="h-[101px] rounded-[18px] bg-[#131A2A] border border-white/[0.06] px-[18px] py-[16px] flex items-center gap-[14px] min-w-0">
+            <svg className="w-5 h-5 text-[#34D399] shrink-0" viewBox="0 0 20 20" fill="none">
+              <path
+                d="M 10.8 2.5 C 10.8 5.2 13.7 6.7 13.7 10.2 C 13.7 12.6 11.9 14.5 9.8 14.5 C 7.7 14.5 6.3 13 6.3 11 C 6.3 9.7 6.9 8.7 7.6 7.8 C 5.5 8.8 4.2 10.9 4.2 13.1 C 4.2 16 6.7 17.9 10 17.9 C 13.5 17.9 16 15.4 16 11.8 C 16 7.9 13.4 4.8 10.8 2.5 Z"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <div className="flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden">
+              <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">
+                {labels.streakLabel}
+              </span>
+              <span
+                className="text-[24px] xl:text-[26px] font-bold text-[#EEF1F8] leading-[32px] font-sans tracking-tight whitespace-nowrap tabular-nums truncate max-w-full"
+                title={streakValueLabel}
+              >
+                {streakValueLabel}
+              </span>
+              <span className="text-[12px] font-normal text-[#6E7891] leading-[15px] pt-[2px] truncate max-w-full">
+                {streakSubLabel}
+              </span>
+            </div>
+          </div>
+
+          {/* Card 6: Пиковый фокус / Пик спокойствия */}
+          <div className="h-[101px] rounded-[18px] bg-[#131A2A] border border-white/[0.06] px-[18px] py-[16px] flex items-center gap-[14px] min-w-0">
+            <svg className="w-5 h-5 text-[#38BDF8] shrink-0" viewBox="0 0 20 20" fill="none">
+              <path
+                d="M 2.5 14.5 L 6.5 9.5 L 9.5 12 L 13 5.5 L 17.5 14.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx="13" cy="5.5" r="1.5" fill="currentColor" />
+            </svg>
+            <div className="flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden">
+              <span className="text-[13px] text-[#A3ACC2] font-normal leading-[16px] truncate max-w-full">
+                {labels.peakLabel}
+              </span>
+              {diagnostics.hasTimelineData ? (
+                <div
+                  className="flex items-baseline gap-1.5 min-w-0 max-w-full whitespace-nowrap"
+                  title={`${diagnostics.peakValue}% · ${formatDiagnosticDurationRu(diagnostics.peakDurationSec)}`}
+                >
+                  <span className="text-[24px] xl:text-[26px] font-bold text-[#EEF1F8] leading-[32px] font-sans tracking-tight tabular-nums">
+                    {diagnostics.peakValue}%
+                  </span>
+                  <span className="text-[14px] xl:text-[15px] font-semibold text-[#A3ACC2] leading-[22px] tabular-nums truncate">
+                    · {formatDiagnosticDurationRu(diagnostics.peakDurationSec)}
+                  </span>
+                </div>
+              ) : isLegacyWithoutTimeline && record.maxFocusScore > 0 ? (
+                <span className="text-[24px] xl:text-[26px] font-bold text-[#EEF1F8] leading-[32px] font-sans tracking-tight whitespace-nowrap tabular-nums">
+                  {Math.round(record.maxFocusScore)}%
+                </span>
+              ) : (
+                <div className="flex items-baseline gap-1.5 min-w-0 max-w-full whitespace-nowrap">
+                  <span className="text-[24px] xl:text-[26px] font-bold text-[#EEF1F8] leading-[32px] font-sans tracking-tight tabular-nums">
+                    0%
+                  </span>
+                  <span className="text-[14px] xl:text-[15px] font-semibold text-[#A3ACC2] leading-[22px] tabular-nums truncate">
+                    · 0 с
+                  </span>
+                </div>
+              )}
+              <span className={`text-[12px] font-normal ${peakSubInfo.toneClass} leading-[15px] pt-[2px] truncate max-w-full`}>
+                {peakSubInfo.text}
               </span>
             </div>
           </div>
@@ -259,15 +447,17 @@ export const SessionSummaryScreen: React.FC = () => {
         <div className="w-full min-h-[276px] rounded-[20px] bg-[#131A2A] border border-white/[0.06] p-[24px_25px] flex flex-col justify-between gap-3 mt-4">
           {/* Chart Header */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[15px] font-semibold text-[#EEF1F8]">Фокус в течение сессии</h3>
+            <h3 className="text-[15px] font-semibold text-[#EEF1F8]">{labels.chartTitle}</h3>
             <div className="flex items-center gap-5 text-[12px] text-[#A3ACC2]">
               <span className="flex items-center gap-1.5">
                 <span className="w-3.5 h-[2px] bg-[#FF7A2F] rounded-full inline-block" />
-                фокус
+                {labels.legendMetricLabel}
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="w-3.5 h-[1px] border-t border-dashed border-[#EEF1F8]/55 inline-block" />
-                порог {activeThreshold}%
+                {explicitUpperThreshold !== undefined
+                  ? `коридор ${activeThreshold}–${explicitUpperThreshold}%`
+                  : `порог ${activeThreshold}%`}
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full border border-[#FBBF24] inline-block" />
@@ -306,6 +496,18 @@ export const SessionSummaryScreen: React.FC = () => {
                 strokeDasharray="4 4"
                 opacity="0.55"
               />
+              {upperThresholdY !== null && (
+                <line
+                  x1={0}
+                  y1={upperThresholdY}
+                  x2={chartWidth}
+                  y2={upperThresholdY}
+                  stroke="#38BDF8"
+                  strokeWidth="1"
+                  strokeDasharray="4 4"
+                  opacity="0.55"
+                />
+              )}
 
               {points.length >= 2 && (
                 <>
@@ -324,7 +526,9 @@ export const SessionSummaryScreen: React.FC = () => {
 
                   {/* Dip circles */}
                   {points.map((p: FocusTimelinePoint, i: number) => {
-                    if (p.focus >= activeThreshold) return null;
+                    const isDipPoint =
+                      record.timeline !== undefined ? p.isDip : p.focus < activeThreshold;
+                    if (!isDipPoint) return null;
                     const { x, y } = getCoord(i, p.focus);
                     return (
                       <circle
@@ -346,7 +550,13 @@ export const SessionSummaryScreen: React.FC = () => {
                   cy={getCoord(0, points[0].focus).y}
                   r="4"
                   fill="#0B0F1A"
-                  stroke={points[0].focus < activeThreshold ? '#FBBF24' : '#FF7A2F'}
+                  stroke={
+                    (record.timeline !== undefined
+                      ? points[0].isDip
+                      : points[0].focus < activeThreshold)
+                      ? '#FBBF24'
+                      : '#FF7A2F'
+                  }
                   strokeWidth="2"
                 />
               )}
@@ -388,7 +598,7 @@ export const SessionSummaryScreen: React.FC = () => {
 
       {/* 5. Bottom Action Buttons: w-full, responsive */}
       <div className="w-full border-t border-white/[0.06] pt-4 mt-auto flex flex-wrap items-center justify-between gap-3">
-        {/* Открыть историю: #1F2840 background */}
+        {/* Открыть историю / К истории: #1F2840 background */}
         <button
           onClick={() => setActiveNav('history')}
           className="h-[44px] px-[18px] rounded-xl bg-[#1F2840] hover:bg-[#283556] border border-white/[0.08] text-[15px] font-semibold text-[#EEF1F8] flex items-center gap-2 transition-colors cursor-pointer"
@@ -416,7 +626,7 @@ export const SessionSummaryScreen: React.FC = () => {
               strokeLinejoin="round"
             />
           </svg>
-          <span>Открыть историю</span>
+          <span>{isHistoryDetail ? 'Назад к истории' : 'Открыть историю'}</span>
         </button>
 
         {/* Новая сессия: Orange, black text #1A0E06, hollow outlined triangle icon */}

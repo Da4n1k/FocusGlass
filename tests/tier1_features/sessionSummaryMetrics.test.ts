@@ -126,3 +126,104 @@ test('Summary Metrics: buildSessionInsightRu adapts insight to session metrics a
   });
   assert.ok(buildSessionInsightRu(steadyRec, []).includes('90% времени'));
 });
+
+test('Summary Metrics: buildSessionInsightRu surfaces fleeting peak vs strong sustained streak notes', () => {
+  const baseTs = Date.UTC(2026, 11, 10, 10, 0, 0);
+  const makeBlockPoints = (blocks: Array<{ seconds: number; focus: number }>, threshold: number) => {
+    const pts: FocusTimelinePoint[] = [];
+    let t = baseTs;
+    for (const b of blocks) {
+      for (let i = 0; i < b.seconds; i++) {
+        pts.push({ time: '10:00', timestamp: t, focus: b.focus, isDip: b.focus < threshold });
+        t += 1000;
+      }
+    }
+    return pts;
+  };
+
+  // Fleeting 6s spike to 99% alongside a 5-minute sustained focus block at 78%
+  const spikePoints = makeBlockPoints(
+    [
+      { seconds: 5, focus: 40 },
+      { seconds: 300, focus: 78 },
+      { seconds: 10, focus: 40 },
+      { seconds: 6, focus: 99 },
+      { seconds: 10, focus: 40 },
+    ],
+    60
+  );
+  const spikeRec = makeRecord({
+    threshold: 60,
+    durationSeconds: 331,
+    timeInFocusSeconds: 306,
+    distractionEventsCount: 2,
+    averageFocusScore: 76,
+    maxFocusScore: 99,
+  });
+  const spikeInsight = buildSessionInsightRu(spikeRec, spikePoints);
+  assert.ok(spikeInsight.includes('кратковременным (6 с)'), `Got: ${spikeInsight}`);
+  assert.ok(spikeInsight.includes('5 мин'), `Got: ${spikeInsight}`);
+
+  // Fleeting peak WITHOUT a sustained >=60s streak
+  const fleetingOnlyPoints = makeBlockPoints(
+    [
+      { seconds: 25, focus: 45 },
+      { seconds: 6, focus: 99 },
+      { seconds: 25, focus: 45 },
+    ],
+    60
+  );
+  const fleetingOnlyRec = makeRecord({
+    threshold: 60,
+    durationSeconds: 56,
+    timeInFocusSeconds: 6,
+    distractionEventsCount: 3,
+    averageFocusScore: 51,
+  });
+  const fleetingOnlyInsight = buildSessionInsightRu(fleetingOnlyRec, fleetingOnlyPoints);
+  assert.ok(fleetingOnlyInsight.includes('кратковременным (6 с)'), `Got: ${fleetingOnlyInsight}`);
+  assert.ok(fleetingOnlyInsight.includes('разовый всплеск'), `Got: ${fleetingOnlyInsight}`);
+
+  // Strong sustained peak (>=60s) + sustained streak
+  const sustainedPoints = makeBlockPoints(
+    [
+      { seconds: 5, focus: 45 },
+      { seconds: 90, focus: 92 },
+      { seconds: 5, focus: 45 },
+    ],
+    60
+  );
+  const sustainedRec = makeRecord({
+    threshold: 60,
+    durationSeconds: 100,
+    timeInFocusSeconds: 90,
+    distractionEventsCount: 1,
+    averageFocusScore: 87,
+  });
+  const sustainedInsight = buildSessionInsightRu(sustainedRec, sustainedPoints);
+  assert.ok(sustainedInsight.includes('Устойчивый пик 92%'), `Got: ${sustainedInsight}`);
+  assert.ok(sustainedInsight.includes('1 мин 30 с'), `Got: ${sustainedInsight}`);
+
+  // Inverted reaction wording adapts for single-threshold and corridor modes
+  const invertedSteady = makeRecord({
+    threshold: 60,
+    invertReaction: true,
+    durationSeconds: 600,
+    timeInFocusSeconds: 540,
+    distractionEventsCount: 1,
+  });
+  assert.ok(buildSessionInsightRu(invertedSteady, []).includes('не выше порога 60%'));
+
+  const invertedCorridorDips = makeRecord({
+    threshold: 40,
+    corridorEnabled: true,
+    upperThreshold: 80,
+    invertReaction: true,
+    durationSeconds: 600,
+    timeInFocusSeconds: 300,
+    distractionEventsCount: 6,
+  });
+  const invCorridorInsight = buildSessionInsightRu(invertedCorridorDips, []);
+  assert.ok(invCorridorInsight.includes('попаданий в коридор 40–80%'), `Got: ${invCorridorInsight}`);
+  assert.ok(invCorridorInsight.includes('скорректировать порог'), `Got: ${invCorridorInsight}`);
+});

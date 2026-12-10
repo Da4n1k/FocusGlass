@@ -194,7 +194,7 @@ export const SessionScreen: React.FC = () => {
   const paddingX = 10;
   const paddingY = 10;
 
-  const points = focusTimeline;
+  const points = focusTimeline.slice(-600);
   const stepX = (chartWidth - paddingX * 2) / Math.max(1, points.length - 1);
 
   const getCoord = (idx: number, val: number) => {
