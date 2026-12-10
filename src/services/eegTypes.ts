@@ -270,6 +270,9 @@ export interface SessionRecord extends SessionStatistics {
   mode: 'concentration' | 'relaxation';
   deviceSource: DeviceSource;
   threshold: number;
+  corridorEnabled?: boolean;
+  upperThreshold?: number;
+  invertReaction?: boolean;
   timeline?: FocusTimelinePoint[];
 }
 

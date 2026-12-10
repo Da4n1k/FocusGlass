@@ -48,6 +48,10 @@ function isSessionRecord(value: unknown): value is SessionRecord {
       r.deviceSource === 'bluetooth' ||
       r.deviceSource === 'external') &&
     typeof r.durationSeconds === 'number' &&
+    (r.corridorEnabled === undefined || typeof r.corridorEnabled === 'boolean') &&
+    (r.upperThreshold === undefined ||
+      (typeof r.upperThreshold === 'number' && Number.isFinite(r.upperThreshold))) &&
+    (r.invertReaction === undefined || typeof r.invertReaction === 'boolean') &&
     (r.timeline === undefined || (Array.isArray(r.timeline) && r.timeline.every(isTimelinePoint)))
   );
 }

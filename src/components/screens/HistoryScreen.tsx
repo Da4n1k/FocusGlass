@@ -9,6 +9,10 @@ import {
   getWeeklyBarDays,
   getWeeklyFocusSummary,
 } from '../../services/sessionHistoryMetrics';
+import {
+  computeSessionRecordDiagnostics,
+  formatDiagnosticDurationRu,
+} from '../../services/sessionAnalytics';
 
 export const HistoryScreen: React.FC = () => {
   const { sessionHistory, exportSessionsCsv, clearSessionHistory, openSessionSummary } =
@@ -181,17 +185,19 @@ export const HistoryScreen: React.FC = () => {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-white/[0.05] text-[11px] uppercase font-semibold text-[#6E7891] tracking-wider h-[47px]">
-                <th className="px-6 font-semibold">Дата</th>
-                <th className="px-6 font-semibold">Длительность</th>
-                <th className="px-6 font-semibold">Средний фокус</th>
-                <th className="px-6 font-semibold">Отвлечения</th>
-                <th className="px-6 text-right w-14"></th>
+                <th className="px-5 font-semibold">Дата</th>
+                <th className="px-5 font-semibold">Длительность</th>
+                <th className="px-5 font-semibold">Средний фокус</th>
+                <th className="px-5 font-semibold">Макс. серия</th>
+                <th className="px-5 font-semibold">Пик</th>
+                <th className="px-5 font-semibold">Отвлечения</th>
+                <th className="px-4 text-right w-12"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.05]">
               {sessionHistory.length === 0 ? (
                 <tr className="h-[64px]">
-                  <td colSpan={5} className="px-6 text-center text-[14px] text-[#6E7891]">
+                  <td colSpan={7} className="px-6 text-center text-[14px] text-[#6E7891]">
                     Пока нет завершённых сессий
                   </td>
                 </tr>
@@ -200,6 +206,12 @@ export const HistoryScreen: React.FC = () => {
                   const avg = Math.round(record.averageFocusScore);
                   const lightbarColor = getLightbarColorHex(avg);
                   const isLatest = index === 0;
+                  const diagnostics = computeSessionRecordDiagnostics(record);
+                  const streakCell = diagnostics.hasTimelineData
+                    ? formatDiagnosticDurationRu(diagnostics.longestFocusStreakSec)
+                    : '—';
+                  const legacyPeakCell =
+                    record.maxFocusScore > 0 ? `${Math.round(record.maxFocusScore)}%` : '—';
 
                   return (
                     <tr
@@ -219,16 +231,16 @@ export const HistoryScreen: React.FC = () => {
                           : 'hover:bg-white/[0.03]'
                       }`}
                     >
-                      <td className="px-6 text-[14px] font-medium text-[#EEF1F8] whitespace-nowrap">
+                      <td className="px-5 text-[14px] font-medium text-[#EEF1F8] whitespace-nowrap">
                         {formatHistoryDateRu(record.startedAt)}
                       </td>
-                      <td className="px-6 text-[14px] font-normal text-[#EEF1F8] whitespace-nowrap">
+                      <td className="px-5 text-[14px] font-normal text-[#EEF1F8] whitespace-nowrap">
                         {formatTableDurationRu(record.durationSeconds)}
                       </td>
-                      <td className="px-6 whitespace-nowrap">
+                      <td className="px-5 whitespace-nowrap">
                         <div className="flex items-center gap-3">
                           <span
-                            className="w-[120px] h-[6px] rounded-full shrink-0"
+                            className="w-[92px] h-[6px] rounded-full shrink-0"
                             style={{ backgroundColor: lightbarColor }}
                           />
                           <span className="text-[14px] font-semibold text-[#EEF1F8] tabular-nums">
@@ -236,10 +248,46 @@ export const HistoryScreen: React.FC = () => {
                           </span>
                         </div>
                       </td>
-                      <td className="px-6 text-[14px] font-normal text-[#EEF1F8] tabular-nums whitespace-nowrap">
+                      <td className="px-5 text-[14px] font-normal text-[#EEF1F8] tabular-nums whitespace-nowrap">
+                        {streakCell}
+                      </td>
+                      <td
+                        className="px-5 text-[14px] font-normal tabular-nums whitespace-nowrap"
+                        title={
+                          diagnostics.hasTimelineData
+                            ? diagnostics.isPeakFleeting
+                              ? 'Кратковременный всплеск'
+                              : diagnostics.isPeakSustained
+                                ? 'Устойчивое удержание пика'
+                                : `Удержание около пика (≥${diagnostics.peakBandLower}%)`
+                            : 'Нет данных таймлайна'
+                        }
+                      >
+                        {diagnostics.hasTimelineData ? (
+                          <span className="inline-flex items-baseline gap-1">
+                            <span className="font-semibold text-[#EEF1F8]">
+                              {diagnostics.peakValue}%
+                            </span>
+                            <span
+                              className={`text-[13px] ${
+                                diagnostics.isPeakFleeting
+                                  ? 'text-[#FBBF24]'
+                                  : diagnostics.isPeakSustained
+                                    ? 'text-[#6EE7B7]'
+                                    : 'text-[#A3ACC2]'
+                              }`}
+                            >
+                              · {formatDiagnosticDurationRu(diagnostics.peakDurationSec)}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-[#A3ACC2]">{legacyPeakCell}</span>
+                        )}
+                      </td>
+                      <td className="px-5 text-[14px] font-normal text-[#EEF1F8] tabular-nums whitespace-nowrap">
                         {record.distractionEventsCount}
                       </td>
-                      <td className="px-6 text-right">
+                      <td className="px-4 text-right">
                         <span
                           aria-label="Открыть статистику сессии"
                           className="inline-flex items-center justify-center p-1 text-[#6E7891] group-hover:text-[#EEF1F8] transition-colors"

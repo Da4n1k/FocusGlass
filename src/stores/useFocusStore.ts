@@ -41,6 +41,7 @@ import {
   mergeSession,
   type SessionStorageBackend,
 } from '../services/sessionRepository';
+import { computeSessionRecordDiagnostics } from '../services/sessionAnalytics';
 
 const SETTINGS_STORAGE_KEY = 'focusglass.settings.v1';
 const LEGACY_CALIBRATION_STORAGE_KEY = 'focusglass.calibration.v1';
@@ -224,6 +225,7 @@ interface FocusStoreState {
   setOnboardingStep: (step: 'welcome' | 'connect' | 'sensors' | 'calibrating' | 'done') => void;
   focusTimeline: FocusTimelinePoint[];
   lastCompletedSession: SessionRecord | null;
+  summarySource: 'completed' | 'history';
   isSessionEnded: boolean;
   finishSession: () => void;
   openSessionSummary: (record: SessionRecord) => void;
@@ -482,6 +484,10 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       mode: settings.mode,
       deviceSource: settings.deviceSource,
       threshold: settings.threshold,
+      ...(settings.corridorEnabled
+        ? { corridorEnabled: true, upperThreshold: settings.upperThreshold }
+        : {}),
+      ...(settings.invertReaction ? { invertReaction: true } : {}),
       ...(focusTimeline.length > 0 ? { timeline: [...focusTimeline] } : {}),
     };
   };
@@ -640,7 +646,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         focus: currentMetric,
         isDip,
       };
-      updatedTimeline = [...state.focusTimeline.slice(-599), newPoint];
+      updatedTimeline = [...state.focusTimeline.slice(-7199), newPoint];
     }
 
     const visualsForStore = updateStabilizedOverlayVisuals(
@@ -886,6 +892,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
     setOnboardingStep: (step) => set({ onboardingStep: step }),
     focusTimeline: [],
     lastCompletedSession: null,
+    summarySource: 'completed',
     isSessionEnded: false,
     isGentleAlertDismissed: false,
     dismissGentleAlert: () => set({ isGentleAlertDismissed: true }),
@@ -907,6 +914,10 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         mode: settings.mode,
         deviceSource: settings.deviceSource,
         threshold: settings.threshold,
+        ...(settings.corridorEnabled
+          ? { corridorEnabled: true, upperThreshold: settings.upperThreshold }
+          : {}),
+        ...(settings.invertReaction ? { invertReaction: true } : {}),
         timeline: [...focusTimeline],
       };
       const shouldPersist = sessionStats.durationSeconds >= MIN_SESSION_SECONDS;
@@ -921,6 +932,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       get().resetSession(false);
       set({
         lastCompletedSession: record,
+        summarySource: 'completed',
         sessionHistory: updatedHistory,
         activeNav: 'summary',
         isSessionEnded: true,
@@ -938,6 +950,7 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
       );
       set({
         lastCompletedSession: record,
+        summarySource: 'history',
         activeNav: 'summary',
         thresholdBlurActive: visuals.thresholdBlurActive,
         overlayVisuals: visuals,
@@ -1581,10 +1594,15 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
         'min_score_pct',
         'max_score_pct',
         'artifacts_count',
+        'longest_focus_streak_sec',
+        'peak_value_pct',
+        'peak_duration_sec',
       ].join(',');
 
-      const lines = rows.map((r) =>
-        [
+      const lines = rows.map((r) => {
+        const diag = computeSessionRecordDiagnostics(r);
+        const peakExport = diag.hasTimelineData ? diag.peakValue : Math.round(r.maxFocusScore);
+        return [
           r.id,
           r.startedAt,
           r.endedAt,
@@ -1599,10 +1617,13 @@ export const useFocusStore = create<FocusStoreState>((set, get) => {
           r.minFocusScore,
           r.maxFocusScore,
           r.artifactCount,
+          diag.longestFocusStreakSec,
+          peakExport,
+          diag.peakDurationSec,
         ]
           .map(escapeCsv)
-          .join(',')
-      );
+          .join(',');
+      });
 
       const csv = [header, ...lines].join('\n');
       const dateStr = new Date().toISOString().slice(0, 10);

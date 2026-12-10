@@ -1,4 +1,9 @@
 import type { FocusTimelinePoint, SessionRecord } from './eegTypes';
+import {
+  computeSessionRecordDiagnostics,
+  formatDiagnosticDurationRu,
+  type SessionDiagnostics,
+} from './sessionAnalytics';
 
 export interface FocusDeltaSummary {
   text: string;
@@ -100,12 +105,38 @@ export function getDistractionIntervalLabel(
   return `в среднем раз в ${avgHours} ч`;
 }
 
+function buildDiagnosticNoteRu(diagnostics: SessionDiagnostics): string | null {
+  if (!diagnostics.hasTimelineData || diagnostics.timelineSpanSec < 20) {
+    return null;
+  }
+
+  const peakDur = formatDiagnosticDurationRu(diagnostics.peakDurationSec);
+  const streakDur = formatDiagnosticDurationRu(diagnostics.longestFocusStreakSec);
+
+  if (diagnostics.isPeakFleeting) {
+    if (diagnostics.hasSustainedStreak) {
+      return `Пик ${diagnostics.peakValue}% был кратковременным (${peakDur}), но лучшая непрерывная серия составила ${streakDur}.`;
+    }
+    return `Пик ${diagnostics.peakValue}% оказался кратковременным (${peakDur}) — ориентируйтесь на устойчивое удержание, а не на разовый всплеск.`;
+  }
+
+  if (diagnostics.hasSustainedStreak) {
+    if (diagnostics.isPeakSustained) {
+      return `Устойчивый пик ${diagnostics.peakValue}% удерживался ${peakDur}, а лучшая непрерывная серия составила ${streakDur}.`;
+    }
+    return `Лучшая непрерывная серия в целевой зоне составила ${streakDur}.`;
+  }
+
+  return null;
+}
+
 /**
- * Generates a data-driven Russian insight from session metrics and timeline.
+ * Generates a data-driven Russian insight from session metrics, timeline, and diagnostics.
  */
 export function buildSessionInsightRu(
   record: SessionRecord,
-  points: FocusTimelinePoint[]
+  points: FocusTimelinePoint[],
+  diagnosticsOverride?: SessionDiagnostics
 ): string {
   const isCalmMode = record.mode === 'relaxation';
   const metricNoun = isCalmMode ? 'спокойствие' : 'фокус';
@@ -114,6 +145,15 @@ export function buildSessionInsightRu(
   if (record.durationSeconds < 30) {
     return `Короткая сессия (${Math.max(1, Math.round(record.durationSeconds))} сек) со средним показателем ${Math.round(record.averageFocusScore)}%. Для более точной динамики попробуйте поработать от 10 минут.`;
   }
+
+  const diagnostics =
+    diagnosticsOverride ??
+    computeSessionRecordDiagnostics({
+      ...record,
+      timeline: points,
+    });
+
+  let baseInsight: string;
 
   if (points.length >= 6) {
     const mid = Math.floor(points.length / 2);
@@ -124,20 +164,46 @@ export function buildSessionInsightRu(
     const halfDiff = firstHalfAvg - secondHalfAvg;
 
     if (halfDiff >= 8) {
-      return `лучше всего вы держали ${metricNoun} в первой половине сессии (${Math.round(firstHalfAvg)}% против ${Math.round(secondHalfAvg)}%). Короткий перерыв каждые 25–30 минут поможет избежать спада.`;
-    }
-    if (halfDiff <= -8) {
+      baseInsight = `лучше всего вы держали ${metricNoun} в первой половине сессии (${Math.round(firstHalfAvg)}% против ${Math.round(secondHalfAvg)}%). Короткий перерыв каждые 25–30 минут поможет избежать спада.`;
+    } else if (halfDiff <= -8) {
       const grewVerb = isCalmMode ? 'выросло' : 'вырос';
-      return `во второй половине сессии ${metricNoun} ${grewVerb} с ${Math.round(firstHalfAvg)}% до ${Math.round(secondHalfAvg)}% — вы уверенно вошли в рабочий ритм.`;
+      baseInsight = `во второй половине сессии ${metricNoun} ${grewVerb} с ${Math.round(firstHalfAvg)}% до ${Math.round(secondHalfAvg)}% — вы уверенно вошли в рабочий ритм.`;
+    } else {
+      baseInsight = buildThresholdInsightRu(record, inFocusPct);
     }
+  } else {
+    baseInsight = buildThresholdInsightRu(record, inFocusPct);
   }
 
+  const diagnosticNote = buildDiagnosticNoteRu(diagnostics);
+  return diagnosticNote ? `${baseInsight} ${diagnosticNote}` : baseInsight;
+}
+
+function buildThresholdInsightRu(record: SessionRecord, inFocusPct: number): string {
+  const hasCorridor = Boolean(record.corridorEnabled && record.upperThreshold !== undefined);
+  const isInverted = Boolean(record.invertReaction);
+  const zoneDesc = isInverted
+    ? hasCorridor
+      ? `вне коридора ${record.threshold}–${record.upperThreshold}%`
+      : `не выше порога ${record.threshold}%`
+    : hasCorridor
+      ? `в коридоре ${record.threshold}–${record.upperThreshold}%`
+      : `выше порога ${record.threshold}%`;
+
   if (inFocusPct >= 80 && record.distractionEventsCount <= 2) {
-    return `ровная и устойчивая сессия: ${inFocusPct}% времени выше порога ${record.threshold}% при минимуме отвлечений (${record.distractionEventsCount}).`;
+    return `ровная и устойчивая сессия: ${inFocusPct}% времени ${zoneDesc} при минимуме отвлечений (${record.distractionEventsCount}).`;
   }
 
   if (record.distractionEventsCount >= 5) {
-    return `зафиксировано ${record.distractionEventsCount} просадок ниже порога ${record.threshold}%. Попробуйте снизить порог на 5–10% или увеличить сглаживание в настройках.`;
+    const dipDesc = isInverted
+      ? hasCorridor
+        ? `попаданий в коридор ${record.threshold}–${record.upperThreshold}%`
+        : `превышений порога ${record.threshold}%`
+      : hasCorridor
+        ? `выходов за коридор ${record.threshold}–${record.upperThreshold}%`
+        : `просадок ниже порога ${record.threshold}%`;
+    const thresholdTip = isInverted ? 'скорректировать порог' : 'снизить порог';
+    return `зафиксировано ${record.distractionEventsCount} ${dipDesc}. Попробуйте ${thresholdTip} на 5–10% или увеличить сглаживание в настройках.`;
   }
 
   return `стабильный темп: ${inFocusPct}% времени в целевой зоне (средний балл ${Math.round(record.averageFocusScore)}%).`;
