@@ -842,21 +842,17 @@ fn run_dim(
         true,
         "Native layer-shell dim (no blur on this compositor); click-through".into(),
     );
+    // Client-side eased fade so the dim glides in/out instead of snapping, matching
+    // the smoothness the WebKit overlay got from its CSS transition.
+    let mut displayed = 0.0f64;
     loop {
         if receiver.recv_timeout(TICK) == Err(crossbeam_channel::RecvTimeoutError::Disconnected) {
             return Ok(());
         }
-        if std::env::var_os("FG_DIM_TEST").is_some() {
-            // Diagnostic: force a steady dim so the native surface can be inspected
-            // without driving the biofeedback engine. Off in production.
-            state.reconcile(true, 0.6, &qh);
-            if let Some(error) = state.error.take() {
-                return Err(wayland_error(error));
-            }
-            queue.roundtrip(&mut state).map_err(wayland_error)?;
-            continue;
-        }
-        let (active, opacity) = {
+        let target_opacity = if std::env::var_os("FG_DIM_TEST").is_some() {
+            // Diagnostic: force a steady dim without driving the engine. Off in production.
+            0.6
+        } else {
             let target = target
                 .lock()
                 .map_err(|_| AppError::LockPoisoned("Linux blur target"))?;
@@ -867,20 +863,26 @@ fn run_dim(
                     && target
                         .updated
                         .is_some_and(|t| now.saturating_duration_since(t) < HEARTBEAT_TIMEOUT));
-            let opacity = if preview && target.opacity <= 0.0 {
+            if !live {
+                0.0
+            } else if preview && target.opacity <= 0.0 {
                 0.6
             } else {
                 target.opacity
-            };
-            (live, opacity)
+            }
         };
-        state.reconcile(active, opacity, &qh);
+        displayed += (target_opacity - displayed) * 0.22;
+        if (target_opacity - displayed).abs() < 0.004 {
+            displayed = target_opacity;
+        }
+        let active = displayed > 0.003;
+        state.reconcile(active, displayed, &qh);
         if let Some(error) = state.error.take() {
             return Err(wayland_error(error));
         }
         queue.roundtrip(&mut state).map_err(wayland_error)?;
         if let Ok(mut status) = status.lock() {
-            status.requested = active;
+            status.requested = target_opacity > 0.0;
             status.mapped_outputs = state.surfaces.iter().filter(|s| s.buffer.is_some()).count();
             status.active = status.mapped_outputs > 0;
         }
@@ -1037,25 +1039,64 @@ fn redraw_dim(
     Ok(())
 }
 
-/// Premultiplied dark translucent fill (ARGB8888); alpha scales the dimming.
+fn rounded_rect(ctx: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    use std::f64::consts::PI;
+    ctx.new_sub_path();
+    ctx.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+    ctx.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+    ctx.arc(x + r, y + h - r, r, PI / 2.0, PI);
+    ctx.arc(x + r, y + r, r, PI, 1.5 * PI);
+    ctx.close_path();
+}
+
+/// Draws the dim frame with cairo (premultiplied ARGB32 == wl_shm Argb8888): a dark
+/// translucent fill plus a centred cue card that fades in as the dim deepens.
 fn dim_buffer(width: u32, height: u32, opacity: f64) -> WorkerResult<(File, i32, i32, u8)> {
-    let length = u64::from(width) * u64::from(height) * 4;
-    if width == 0 || height == 0 || width > 16384 || height > 16384 || length > 128 * 1024 * 1024 {
-        return Err(wayland_error(
-            "Wayland dim output exceeds the 128 MiB surface budget",
-        ));
+    use gtk::cairo::{Context, FontSlant, FontWeight, Format, ImageSurface};
+
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(wayland_error("Wayland dim output exceeds the surface budget"));
     }
-    let a = dim_alpha(opacity) as u32;
-    // Dark obsidian tint (#06090F), premultiplied by alpha.
-    let (r, g, b) = (6u32, 9u32, 15u32);
-    let word: u32 = (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255);
-    let px = word.to_ne_bytes();
+    let (w, h) = (width as i32, height as i32);
+    let surface = ImageSurface::create(Format::ARgb32, w, h).map_err(wayland_error)?;
+    let a = opacity.clamp(0.0, 0.95);
+    {
+        let ctx = Context::new(&surface).map_err(wayland_error)?;
+        // Dark obsidian veil (#06090F).
+        ctx.set_source_rgba(6.0 / 255.0, 9.0 / 255.0, 15.0 / 255.0, a);
+        let _ = ctx.paint();
+
+        // Centred cue, fading in with the dim.
+        let card = (((a - 0.12) / 0.30).clamp(0.0, 1.0)) as f64;
+        if card > 0.01 {
+            let (cx, cy) = (width as f64 / 2.0, height as f64 / 2.0);
+            let fs = (height as f64 * 0.026).clamp(16.0, 40.0);
+            ctx.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Bold);
+            ctx.set_font_size(fs);
+            let text = "Внимание рассеивается";
+            let ext = ctx.text_extents(text).map_err(wayland_error)?;
+            let (pad_x, pad_y) = (fs * 1.6, fs * 1.1);
+            let (bw, bh) = (ext.width() + pad_x * 2.0, ext.height() + pad_y * 2.0);
+            rounded_rect(&ctx, cx - bw / 2.0, cy - bh / 2.0, bw, bh, fs * 0.8);
+            ctx.set_source_rgba(0.03, 0.05, 0.09, 0.82 * card);
+            let _ = ctx.fill_preserve();
+            ctx.set_source_rgba(1.0, 0.42, 0.18, 0.55 * card);
+            ctx.set_line_width(2.0);
+            let _ = ctx.stroke();
+            ctx.move_to(
+                cx - ext.width() / 2.0 - ext.x_bearing(),
+                cy - ext.height() / 2.0 - ext.y_bearing(),
+            );
+            ctx.set_source_rgba(1.0, 0.52, 0.22, card);
+            let _ = ctx.show_text(text);
+        }
+    }
+    surface.flush();
+    let stride = surface.stride();
+    let data = surface.take_data().map_err(wayland_error)?;
     let mut file = tempfile::tempfile()?;
-    let row: Vec<u8> = (0..width).flat_map(|_| px).collect();
-    for _ in 0..height {
-        file.write_all(&row)?;
-    }
-    Ok((file, length as i32, (width * 4) as i32, a as u8))
+    file.write_all(&data)?;
+    Ok((file, stride * h, stride, dim_alpha(opacity)))
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for DimState {
