@@ -23,6 +23,9 @@ tungstenite = "0.30"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Already pulled in by tauri/wry; used directly to ask GDK whether the screen is composited.
 gtk = "0.18"
+# Promote the overlay GTK windows to wlr-layer-shell surfaces (Sway/Hyprland/wlroots):
+# pinned per-output on the overlay layer, above tiled windows and on every workspace.
+gtk-layer-shell = { version = "0.8.2", features = ["v0_4", "v0_5", "v0_6"] }
 webkit2gtk = { version = "2.0", features = ["v2_22"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }

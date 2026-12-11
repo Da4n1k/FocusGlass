@@ -116,6 +116,8 @@ fn display_is_composited() -> bool {
 
 #[cfg_attr(windows, allow(dead_code))]
 fn build_linux_overlay(app: &AppHandle, spec: &OverlaySpec) -> AppResult<()> {
+    // Built hidden: wlr-layer-shell must be initialized before the GTK window is
+    // realized/mapped, so we promote it first and only then show it once.
     let window = WebviewWindowBuilder::new(
         app,
         &spec.label,
@@ -130,14 +132,117 @@ fn build_linux_overlay(app: &AppHandle, spec: &OverlaySpec) -> AppResult<()> {
     .skip_taskbar(true)
     .focusable(false)
     .focused(false)
-    .visible(true)
+    .visible(false)
     .build()?;
 
-    window.set_position(PhysicalPosition::new(spec.rect.x, spec.rect.y))?;
-    window.set_size(PhysicalSize::new(spec.rect.width, spec.rect.height))?;
+    #[cfg(target_os = "linux")]
+    let layered = match promote_overlay_to_layer_shell(&window, spec) {
+        Ok(ok) => ok,
+        Err(error) => {
+            eprintln!(
+                "FocusGlass: layer-shell unavailable for {} ({error}); using a plain toplevel",
+                spec.label
+            );
+            false
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let layered = false;
+
+    eprintln!("FocusGlass: overlay {} layer_shell={layered}", spec.label);
+
+    // On a layer surface the compositor owns geometry (anchors cover the whole
+    // output); self-positioning only makes sense for a plain toplevel (X11/Mutter).
+    if !layered {
+        window.set_position(PhysicalPosition::new(spec.rect.x, spec.rect.y))?;
+        window.set_size(PhysicalSize::new(spec.rect.width, spec.rect.height))?;
+    }
+    window.show()?;
     window.set_ignore_cursor_events(true)?;
-    window.hide()?;
+    #[cfg(target_os = "linux")]
+    make_overlay_input_transparent(&window);
+    // FG_OVERLAY_TEST_KEEP_VISIBLE: diagnostic hook to keep the overlay mapped at
+    // startup (so its placement can be inspected). Production path hides as before.
+    if std::env::var_os("FG_OVERLAY_TEST_KEEP_VISIBLE").is_none() {
+        window.hide()?;
+    }
     Ok(())
+}
+
+/// Turns the overlay's GTK window into a wlr-layer-shell surface on the overlay
+/// layer, anchored to all four edges of its planned output, non-interactive for the
+/// keyboard, and pinned to that monitor. Returns `Ok(true)` when the surface really
+/// became a layer window (false ⇒ caller keeps the plain-toplevel fallback).
+#[cfg(target_os = "linux")]
+fn promote_overlay_to_layer_shell(window: &WebviewWindow, spec: &OverlaySpec) -> Result<bool, String> {
+    use gtk::prelude::*;
+    use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+
+    let gtk_window = window
+        .gtk_window()
+        .map_err(|error| format!("gtk_window() failed: {error}"))?;
+
+    gtk_window.init_layer_shell();
+    gtk_window.set_namespace("focusglass-overlay");
+    gtk_window.set_layer(Layer::Overlay);
+    gtk_window.set_keyboard_mode(KeyboardMode::None);
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        gtk_window.set_anchor(edge, true);
+    }
+    // -1: stretch across the whole output, over panels/bars, like a true screen filter.
+    gtk_window.set_exclusive_zone(-1);
+
+    if let Some(monitor) = layer_output_for(&gtk_window, spec) {
+        gtk_window.set_monitor(&monitor);
+    }
+
+    Ok(gtk_window.is_layer_window())
+}
+
+/// Best-effort match of a planned overlay rect to a concrete GDK monitor: exact
+/// top-left position first, else the N-th monitor named by the `overlay-N` label.
+#[cfg(target_os = "linux")]
+fn layer_output_for(
+    gtk_window: &gtk::ApplicationWindow,
+    spec: &OverlaySpec,
+) -> Option<gtk::gdk::Monitor> {
+    use gtk::prelude::*;
+
+    let display = gtk_window.display();
+    let count = display.n_monitors();
+    for index in 0..count {
+        if let Some(monitor) = display.monitor(index) {
+            let geometry = monitor.geometry();
+            if geometry.x() == spec.rect.x && geometry.y() == spec.rect.y {
+                return Some(monitor);
+            }
+        }
+    }
+    let fallback_index = spec
+        .label
+        .rsplit('-')
+        .next()
+        .and_then(|suffix| suffix.parse::<i32>().ok())
+        .unwrap_or(0);
+    display.monitor(fallback_index)
+}
+
+/// Clears the overlay's input region so pointer/touch events pass straight through
+/// to the apps beneath. On a wlr-layer-shell surface Tauri's `set_ignore_cursor_events`
+/// is insufficient — the empty input region must be applied to the toplevel GDK window
+/// itself (which maps to `wl_surface.set_input_region` with an empty region).
+#[cfg(target_os = "linux")]
+fn make_overlay_input_transparent(window: &WebviewWindow) {
+    use gtk::gdk::prelude::*;
+    use gtk::prelude::*;
+
+    let Ok(gtk_window) = window.gtk_window() else {
+        return;
+    };
+    if let Some(gdk_window) = WidgetExt::window(&gtk_window) {
+        let empty = gtk::cairo::Region::create();
+        gdk_window.input_shape_combine_region(&empty, 0, 0);
+    }
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -237,6 +342,8 @@ pub fn set_overlay_visible(
             window.show()?;
             window.set_always_on_top(true)?;
             window.set_ignore_cursor_events(true)?;
+            #[cfg(target_os = "linux")]
+            make_overlay_input_transparent(&window);
         } else {
             window.hide()?;
         }
