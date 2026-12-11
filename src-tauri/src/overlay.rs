@@ -236,12 +236,24 @@ fn make_overlay_input_transparent(window: &WebviewWindow) {
     use gtk::gdk::prelude::*;
     use gtk::prelude::*;
 
+    // Empty input region => the surface receives no pointer/touch; events fall through
+    // to apps beneath. Must be applied to the toplevel AND every descendant GDK window:
+    // the WebKit WebView lives in its own child surface that otherwise keeps a full
+    // (opaque-to-input) region and swallows the mouse even while the window is visually
+    // transparent. Keyboard already passes through (layer-shell KeyboardMode::None).
+    fn clear(win: &gtk::gdk::Window) {
+        let empty = gtk::cairo::Region::create();
+        win.input_shape_combine_region(&empty, 0, 0);
+        for child in win.children() {
+            clear(&child);
+        }
+    }
+
     let Ok(gtk_window) = window.gtk_window() else {
         return;
     };
     if let Some(gdk_window) = WidgetExt::window(&gtk_window) {
-        let empty = gtk::cairo::Region::create();
-        gdk_window.input_shape_combine_region(&empty, 0, 0);
+        clear(&gdk_window);
     }
 }
 
@@ -331,6 +343,19 @@ pub fn set_overlay_visible(
     };
 
     if unified_hud {
+        return Ok(());
+    }
+
+    // On wlroots (Sway/Hyprland) the dim is rendered by the native layer-shell
+    // surface in linux_blur (click-through, flicker-free). Never map the WebKit
+    // overlay there: as a layer surface it grabs the pointer and flickers.
+    #[cfg(target_os = "linux")]
+    if visible
+        && app
+            .try_state::<crate::linux_blur::LinuxBlur>()
+            .and_then(|blur| blur.status().ok())
+            .is_some_and(|status| status.backend == "wayland-dim")
+    {
         return Ok(());
     }
 
