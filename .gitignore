@@ -43,7 +43,7 @@ src-tauri/gen/
 # Claude Code: личные настройки
 .claude/settings.local.json
 
-# Local NeuroSDK2 native libraries (fetched via scripts/fetch-neurosdk2.ps1)
+# Local NeuroSDK2 native libraries (fetched via scripts/fetch-neurosdk2*.ps1/.sh)
 src-tauri/vendor/*.dll
 src-tauri/vendor/*.so
 src-tauri/vendor/*.dylib
@@ -51,3 +51,11 @@ src-tauri/vendor/*.lib
 native/build/
 native/stage/
 native/bundle/
+
+# Linux: libneurosdk2.so зависимости (fetch-neurosdk2-linux.sh --deps)
+src-tauri/vendor/neurosdk2-deps/
+
+# Pulse server local DB
+server/pulse.db
+server/pulse.db-wal
+server/pulse.db-shm

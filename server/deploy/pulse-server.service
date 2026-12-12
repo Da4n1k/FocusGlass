@@ -1,0 +1,24 @@
+# systemd-юнит для сервера (на VM). Положить в /etc/systemd/system/pulse-server.service
+# Правь путь к pulse_server.py, токен и порты. Затем:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pulse-server
+[Unit]
+Description=FocusGlass Pulse Server (TCP ingest + web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# слушаем только localhost по HTTP (наружу отдаёт nginx), TCP-ингест — наружу
+ExecStart=/usr/bin/python3 /opt/focusglass/server/pulse_server.py \
+    --host 0.0.0.0 \
+    --http-port 8080 \
+    --tcp-port 9009 \
+    --db /var/lib/pulse/pulse.db \
+    --token CHANGE_ME_TOKEN
+Restart=always
+RestartSec=3
+DynamicUser=yes
+StateDirectory=pulse
+# БД окажется в /var/lib/pulse (StateDirectory), укажи --db туда же
+
+[Install]
+WantedBy=multi-user.target

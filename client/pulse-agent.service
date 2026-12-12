@@ -1,0 +1,21 @@
+# systemd USER-юнит для ноута: BrainBit (BLE) -> агент -> сервер.
+# Положить в ~/.config/systemd/user/pulse-agent.service, правь пути/хост/токен:
+#   systemctl --user daemon-reload && systemctl --user enable --now pulse-agent
+#
+# Агент читает NDJSON со stdin, который даёт headless-демка `linux-bci-probe --stream`.
+[Unit]
+Description=FocusGlass Pulse Agent (BrainBit BLE -> rnd.y2k.rest)
+After=bluetooth.target
+
+[Service]
+# Путь к собранной демке и к агенту — поправь под себя.
+# run.sh рядом с демкой прокидывает LD_LIBRARY_PATH к libneurosdk2.so.
+ExecStart=/bin/sh -c '/home/q/neurofit/tools/linux-bci-probe/target/release/linux-bci-probe --stream \
+    | python3 /home/q/neurofit/client/pulse_agent.py run \
+        --url https://rnd.y2k.rest/brainbit --token CHANGE_ME_TOKEN'
+Restart=always
+RestartSec=5
+Environment=PULSE_TOKEN=CHANGE_ME_TOKEN
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+# Автономная Linux-демка для проверки BLE-связи с BrainBit и потока данных.
+# НЕ входит в основной крейт focusglass и не использует Tauri/оверлей-архитектуру.
+# ABI NeuroSDK2 переиспользуется из ../../src-tauri/src/bci/neurosdk_ffi.rs
+# через `#[path]`-включение, чтобы структуры C-ABI оставались единым источником истины.
+[package]
+name = "linux-bci-probe"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Минимальное GUI для проверки BrainBit BLE и телеметрии на Linux"
+
+[[bin]]
+name = "linux-bci-probe"
+path = "src/main.rs"
+
+[dependencies]
+libloading = "0.8"
+eframe = "0.29"
+egui = "0.29"
+ureq = "2.10"
+
+[profile.release]
+opt-level = 2

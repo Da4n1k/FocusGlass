@@ -37,6 +37,9 @@ struct Target {
     preview_until: Option<Instant>,
     preview_blur_px: Option<f64>,
     blur_px: f64,
+    /// Dimming opacity (0..=0.95) from the biofeedback engine; drives the native
+    /// layer-shell dim surface on wlroots compositors that cannot blur.
+    opacity: f64,
     frozen: bool,
 }
 
@@ -91,7 +94,14 @@ impl LinuxBlur {
                 .spawn(move || {
                     let x11 = std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11")
                         || std::env::var_os("WAYLAND_DISPLAY").is_none();
-                    if !x11 && automatic_setup
+                    // The KWin GPU effect only exists on KDE. On other Wayland
+                    // compositors (Sway/Hyprland/wlroots) skip it entirely and fall
+                    // through to the native layer-shell dim below — otherwise its
+                    // setup fails and aborts the worker before the dim can start.
+                    let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+                        .map(|value| value.to_ascii_lowercase().contains("kde"))
+                        .unwrap_or(false);
+                    if !x11 && is_kde && automatic_setup
                         && std::env::var("FOCUSGLASS_AUTO_INSTALL_KWIN").as_deref() != Ok("0")
                     {
                         if let Ok(mut s) = worker_status.lock() {
@@ -114,14 +124,14 @@ impl LinuxBlur {
                         }
                         run(target, &worker_status, receiver)
                     } else {
+                        // wlroots (Sway/Hyprland): no KDE/X11 GPU effect and no blur
+                        // protocol. Fall back to a native layer-shell DIM surface — no
+                        // blur, but click-through (empty wl_surface input region) and
+                        // flicker-free (plain shm buffer, no WebKit).
                         if let Ok(mut s) = worker_status.lock() {
-                            s.backend = "native-effect-required".into();
+                            s.backend = "wayland-dim".into();
                         }
-                        Err(wayland_error(
-                            "FocusGlass KWin effect is not loaded. Install the matching native/ plugin \
-                             and enable it in KDE Desktop Effects. Fullscreen Wayland fallback is \
-                             disabled because it also blurs the FocusGlass dashboard and HUD.",
-                        ))
+                        run_dim(target, &worker_status, receiver)
                     };
                     if let Err(error) = result {
                         set_status(&worker_status, false, error.to_string());
@@ -164,6 +174,7 @@ impl LinuxBlur {
             .map_err(|_| AppError::LockPoisoned("Linux blur target"))?;
         target.active = should_blur(opacity, blur_px);
         target.blur_px = blur_px;
+        target.opacity = opacity;
         target.frozen = frozen;
         target.updated = Some(Instant::now());
         let _ = self.wake.try_send(());
@@ -801,6 +812,373 @@ delegate_noop!(WaylandState: ignore wl_output::WlOutput);
 delegate_noop!(WaylandState: ignore shell::ZwlrLayerShellV1);
 delegate_noop!(WaylandState: ignore effect::ExtBackgroundEffectSurfaceV1);
 delegate_noop!(WaylandState: ignore wayland_client::protocol::wl_region::WlRegion);
+
+// ---------------------------------------------------------------------------
+// Native layer-shell DIM (wlroots/Sway): a dark translucent surface per output,
+// opacity driven by the biofeedback engine. No blur, but protocol-guaranteed
+// click-through (empty wl_surface input region) and flicker-free (plain shm
+// buffer, no WebKit). Replaces the WebKit overlay for dimming on wlroots.
+// ---------------------------------------------------------------------------
+
+fn run_dim(
+    target: Arc<Mutex<Target>>,
+    status: &Mutex<Status>,
+    receiver: Receiver<()>,
+) -> WorkerResult<()> {
+    let connection = Connection::connect_to_env().map_err(wayland_error)?;
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut state = DimState::default();
+    queue.roundtrip(&mut state).map_err(wayland_error)?;
+    queue.roundtrip(&mut state).map_err(wayland_error)?;
+    if state.compositor.is_none() || state.shm.is_none() || state.shell.is_none() {
+        return Err(wayland_error(
+            "Requires wl_compositor, wl_shm and zwlr_layer_shell_v1",
+        ));
+    }
+    set_status(
+        status,
+        true,
+        "Native layer-shell dim (no blur on this compositor); click-through".into(),
+    );
+    // Client-side eased fade so the dim glides in/out instead of snapping, matching
+    // the smoothness the WebKit overlay got from its CSS transition.
+    let mut displayed = 0.0f64;
+    loop {
+        if receiver.recv_timeout(TICK) == Err(crossbeam_channel::RecvTimeoutError::Disconnected) {
+            return Ok(());
+        }
+        let target_opacity = if std::env::var_os("FG_DIM_TEST").is_some() {
+            // Diagnostic: force a steady dim without driving the engine. Off in production.
+            0.6
+        } else {
+            let target = target
+                .lock()
+                .map_err(|_| AppError::LockPoisoned("Linux blur target"))?;
+            let now = Instant::now();
+            let preview = target.preview_until.is_some_and(|deadline| now < deadline);
+            let live = preview
+                || (target.opacity > 0.0
+                    && target
+                        .updated
+                        .is_some_and(|t| now.saturating_duration_since(t) < HEARTBEAT_TIMEOUT));
+            if !live {
+                0.0
+            } else if preview && target.opacity <= 0.0 {
+                0.6
+            } else {
+                target.opacity
+            }
+        };
+        displayed += (target_opacity - displayed) * 0.22;
+        if (target_opacity - displayed).abs() < 0.004 {
+            displayed = target_opacity;
+        }
+        let active = displayed > 0.003;
+        state.reconcile(active, displayed, &qh);
+        if let Some(error) = state.error.take() {
+            return Err(wayland_error(error));
+        }
+        queue.roundtrip(&mut state).map_err(wayland_error)?;
+        if let Ok(mut status) = status.lock() {
+            status.requested = target_opacity > 0.0;
+            status.mapped_outputs = state.surfaces.iter().filter(|s| s.buffer.is_some()).count();
+            status.active = status.mapped_outputs > 0;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DimState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    shell: Option<shell::ZwlrLayerShellV1>,
+    outputs: Vec<(u32, wl_output::WlOutput)>,
+    surfaces: Vec<DimSurface>,
+    opacity: f64,
+    error: Option<String>,
+}
+
+struct DimSurface {
+    output: u32,
+    surface: wl_surface::WlSurface,
+    layer: layer::ZwlrLayerSurfaceV1,
+    buffer: Option<wl_buffer::WlBuffer>,
+    size: (u32, u32),
+    drawn_alpha: u8,
+}
+
+impl Drop for DimSurface {
+    fn drop(&mut self) {
+        self.layer.destroy();
+        self.surface.destroy();
+        if let Some(buffer) = &self.buffer {
+            buffer.destroy();
+        }
+    }
+}
+
+impl DimState {
+    fn reconcile(&mut self, active: bool, opacity: f64, qh: &QueueHandle<Self>) {
+        self.opacity = opacity;
+        if !active {
+            self.surfaces.clear();
+            return;
+        }
+        self.surfaces
+            .retain(|s| self.outputs.iter().any(|(id, _)| *id == s.output));
+        if let (Some(compositor), Some(shell)) = (self.compositor.clone(), self.shell.clone()) {
+            for (id, output) in self.outputs.clone() {
+                if self.surfaces.iter().any(|s| s.output == id) {
+                    continue;
+                }
+                let surface = compositor.create_surface(qh, ());
+                let input = compositor.create_region(qh, ());
+                surface.set_input_region(Some(&input)); // empty => all pointer/touch passes through
+                input.destroy();
+                let layer = shell.get_layer_surface(
+                    &surface,
+                    Some(&output),
+                    shell::Layer::Overlay,
+                    "focusglass-dim".into(),
+                    qh,
+                    id,
+                );
+                layer.set_anchor(
+                    layer::Anchor::Top
+                        | layer::Anchor::Bottom
+                        | layer::Anchor::Left
+                        | layer::Anchor::Right,
+                );
+                layer.set_size(0, 0);
+                layer.set_exclusive_zone(-1); // cover the whole output, over panels/bars
+                layer.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+                surface.commit(); // bufferless; wait for configure before drawing
+                self.surfaces.push(DimSurface {
+                    output: id,
+                    surface,
+                    layer,
+                    buffer: None,
+                    size: (0, 0),
+                    drawn_alpha: 0,
+                });
+            }
+        }
+        // Redraw any already-configured surface whose dim alpha has changed.
+        let want = dim_alpha(opacity);
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
+        let mut err = None;
+        for surface in &mut self.surfaces {
+            if surface.size.0 == 0 || surface.size.1 == 0 || surface.drawn_alpha == want {
+                continue;
+            }
+            if let Err(error) = redraw_dim(surface, &shm, opacity, qh) {
+                err = Some(error.to_string());
+            }
+        }
+        if err.is_some() {
+            self.error = err;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        qh: &QueueHandle<Self>,
+    ) -> WorkerResult<()> {
+        if width == 0 || height == 0 {
+            return Err(wayland_error("Layer-shell supplied an empty output size"));
+        }
+        let opacity = self.opacity;
+        let Some(shm) = self.shm.clone() else {
+            return Err(wayland_error("wl_shm unavailable"));
+        };
+        let Some(surface) = self.surfaces.iter_mut().find(|s| s.output == id) else {
+            return Ok(());
+        };
+        surface.size = (width, height);
+        redraw_dim(surface, &shm, opacity, qh)
+    }
+}
+
+fn dim_alpha(opacity: f64) -> u8 {
+    (opacity.clamp(0.0, 0.95) * 255.0).round() as u8
+}
+
+fn redraw_dim(
+    surface: &mut DimSurface,
+    shm: &wl_shm::WlShm,
+    opacity: f64,
+    qh: &QueueHandle<DimState>,
+) -> WorkerResult<()> {
+    let (width, height) = surface.size;
+    let (file, length, stride, alpha) = dim_buffer(width, height, opacity)?;
+    let pool = shm.create_pool(file.as_fd(), length, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    pool.destroy();
+    surface.surface.attach(Some(&buffer), 0, 0);
+    surface.surface.damage(0, 0, i32::MAX, i32::MAX);
+    surface.surface.commit();
+    if let Some(old) = surface.buffer.replace(buffer) {
+        old.destroy();
+    }
+    surface.drawn_alpha = alpha;
+    Ok(())
+}
+
+fn rounded_rect(ctx: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    use std::f64::consts::PI;
+    ctx.new_sub_path();
+    ctx.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+    ctx.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+    ctx.arc(x + r, y + h - r, r, PI / 2.0, PI);
+    ctx.arc(x + r, y + r, r, PI, 1.5 * PI);
+    ctx.close_path();
+}
+
+/// Draws the dim frame with cairo (premultiplied ARGB32 == wl_shm Argb8888): a dark
+/// translucent fill plus a centred cue card that fades in as the dim deepens.
+fn dim_buffer(width: u32, height: u32, opacity: f64) -> WorkerResult<(File, i32, i32, u8)> {
+    use gtk::cairo::{Context, FontSlant, FontWeight, Format, ImageSurface};
+
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(wayland_error("Wayland dim output exceeds the surface budget"));
+    }
+    let (w, h) = (width as i32, height as i32);
+    let surface = ImageSurface::create(Format::ARgb32, w, h).map_err(wayland_error)?;
+    let a = opacity.clamp(0.0, 0.95);
+    {
+        let ctx = Context::new(&surface).map_err(wayland_error)?;
+        // Dark obsidian veil (#06090F).
+        ctx.set_source_rgba(6.0 / 255.0, 9.0 / 255.0, 15.0 / 255.0, a);
+        let _ = ctx.paint();
+
+        // Centred cue, fading in with the dim.
+        let card = (((a - 0.12) / 0.30).clamp(0.0, 1.0)) as f64;
+        if card > 0.01 {
+            let (cx, cy) = (width as f64 / 2.0, height as f64 / 2.0);
+            let fs = (height as f64 * 0.026).clamp(16.0, 40.0);
+            ctx.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Bold);
+            ctx.set_font_size(fs);
+            let text = "Внимание рассеивается";
+            let ext = ctx.text_extents(text).map_err(wayland_error)?;
+            let (pad_x, pad_y) = (fs * 1.6, fs * 1.1);
+            let (bw, bh) = (ext.width() + pad_x * 2.0, ext.height() + pad_y * 2.0);
+            rounded_rect(&ctx, cx - bw / 2.0, cy - bh / 2.0, bw, bh, fs * 0.8);
+            ctx.set_source_rgba(0.03, 0.05, 0.09, 0.82 * card);
+            let _ = ctx.fill_preserve();
+            ctx.set_source_rgba(1.0, 0.42, 0.18, 0.55 * card);
+            ctx.set_line_width(2.0);
+            let _ = ctx.stroke();
+            ctx.move_to(
+                cx - ext.width() / 2.0 - ext.x_bearing(),
+                cy - ext.height() / 2.0 - ext.y_bearing(),
+            );
+            ctx.set_source_rgba(1.0, 0.52, 0.22, card);
+            let _ = ctx.show_text(text);
+        }
+    }
+    surface.flush();
+    let stride = surface.stride();
+    let data = surface.take_data().map_err(wayland_error)?;
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&data)?;
+    Ok((file, stride * h, stride, dim_alpha(opacity)))
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for DimState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(4), qh, ()))
+                }
+                "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "zwlr_layer_shell_v1" => {
+                    state.shell = Some(registry.bind(name, version.min(4), qh, ()))
+                }
+                "wl_output" => state
+                    .outputs
+                    .push((name, registry.bind(name, version.min(4), qh, ()))),
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                state.surfaces.retain(|s| s.output != name);
+                state.outputs.retain(|(id, output)| {
+                    if *id != name {
+                        return true;
+                    }
+                    if output.version() >= 3 {
+                        output.release();
+                    }
+                    false
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<layer::ZwlrLayerSurfaceV1, u32> for DimState {
+    fn event(
+        state: &mut Self,
+        proxy: &layer::ZwlrLayerSurfaceV1,
+        event: layer::Event,
+        id: &u32,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            layer::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                proxy.ack_configure(serial);
+                if let Err(error) = state.configure(*id, width, height, qh) {
+                    state.error = Some(error.to_string());
+                }
+            }
+            layer::Event::Closed => {
+                state.error = Some("Compositor closed a FocusGlass dim surface".into());
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(DimState: ignore wl_compositor::WlCompositor);
+delegate_noop!(DimState: ignore wl_surface::WlSurface);
+delegate_noop!(DimState: ignore wl_shm::WlShm);
+delegate_noop!(DimState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(DimState: ignore wl_buffer::WlBuffer);
+delegate_noop!(DimState: ignore wl_output::WlOutput);
+delegate_noop!(DimState: ignore shell::ZwlrLayerShellV1);
+delegate_noop!(DimState: ignore wayland_client::protocol::wl_region::WlRegion);
 
 #[cfg(test)]
 mod tests {

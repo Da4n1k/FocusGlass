@@ -404,11 +404,15 @@ impl ActiveSession {
                     }
                 }
                 FamilyListeners::Headband { signal, resist } => {
-                    if !signal.is_null() {
-                        (api.remove_signal_data_callback_headband)(signal);
+                    if let Some(remove) = api.remove_signal_data_callback_headband {
+                        if !signal.is_null() {
+                            remove(signal);
+                        }
                     }
-                    if !resist.is_null() {
-                        (api.remove_resist_callback_headband)(resist);
+                    if let Some(remove) = api.remove_resist_callback_headband {
+                        if !resist.is_null() {
+                            remove(resist);
+                        }
                     }
                 }
                 FamilyListeners::BrainBit2 { signal, resist } => {
@@ -864,33 +868,30 @@ fn register_family_callbacks(
 ) -> AppResult<FamilyListeners> {
     let mut status = OpStatus::default();
     if family == SENSOR_LE_HEADBAND {
-        let mut signal: ListenerHandle = std::ptr::null_mut();
-        let mut resist: ListenerHandle = std::ptr::null_mut();
-        let ok_sig = unsafe {
-            (api.add_signal_data_callback_headband)(
-                sensor,
-                on_hb_signal_callback,
-                &mut signal,
-                user_data,
-                &mut status,
+        // Headband-символы есть не во всех сборках SDK (нет в Linux libneurosdk2.so).
+        let unsupported = || {
+            AppError::Bci(
+                "Headband не поддерживается этой сборкой NeuroSDK2 (отсутствуют символы *Headband)."
+                    .to_string(),
             )
         };
+        let add_signal = api.add_signal_data_callback_headband.ok_or_else(unsupported)?;
+        let add_resist = api.add_resist_callback_headband.ok_or_else(unsupported)?;
+        let mut signal: ListenerHandle = std::ptr::null_mut();
+        let mut resist: ListenerHandle = std::ptr::null_mut();
+        let ok_sig =
+            unsafe { add_signal(sensor, on_hb_signal_callback, &mut signal, user_data, &mut status) };
         if ok_sig == 0 || status.success == 0 {
             status.check("addSignalDataCallbackHeadband")?;
         }
-        let ok_res = unsafe {
-            (api.add_resist_callback_headband)(
-                sensor,
-                on_hb_resist_callback,
-                &mut resist,
-                user_data,
-                &mut status,
-            )
-        };
+        let ok_res =
+            unsafe { add_resist(sensor, on_hb_resist_callback, &mut resist, user_data, &mut status) };
         if ok_res == 0 || status.success == 0 {
             unsafe {
                 if !signal.is_null() {
-                    (api.remove_signal_data_callback_headband)(signal);
+                    if let Some(remove) = api.remove_signal_data_callback_headband {
+                        remove(signal);
+                    }
                 }
             }
             status.check("addResistCallbackHeadband")?;
@@ -1171,6 +1172,271 @@ fn flush_signal_batch(
     let _ = app.emit(EVENT_BRAINBIT_RAW_BATCH, packets);
 }
 
+// ============================================================================
+// Fake BLE source (demo / ad recording).
+//
+// Enabled with `FG_FAKE_BLE=1`. The SDK is never loaded; the driver reports a
+// virtual "BrainBit 9-DEMO" that connects instantly, keeps electrodes green and
+// streams physiologically-shaped synthetic EEG. The concentration level is read
+// live from a control file so another terminal can drive the overlay:
+//
+//     echo focus  > "$XDG_RUNTIME_DIR/focusglass-focus"   # high focus, screen clear
+//     echo drop   > "$XDG_RUNTIME_DIR/focusglass-focus"   # focus lost, screen dims
+//     echo 72     > "$XDG_RUNTIME_DIR/focusglass-focus"   # explicit level 0..100
+//
+// Honest per the Integrity Mandate: the file only sets band amplitudes; the raw
+// channels are a real trig superposition and the % index is computed downstream
+// from them exactly as for a live headband.
+// ============================================================================
+
+pub fn fake_enabled() -> bool {
+    matches!(
+        std::env::var("FG_FAKE_BLE").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("on")
+    )
+}
+
+fn fake_control_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("FG_FAKE_FOCUS_FILE") {
+        if !p.trim().is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    std::path::PathBuf::from(dir).join("focusglass-focus")
+}
+
+/// Parses the control file into a focus target in 0.0..=1.0, keeping `current` on any problem.
+fn read_fake_target(path: &std::path::Path, current: f64) -> f64 {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return current;
+    };
+    let token = raw.trim().split_whitespace().next().unwrap_or("");
+    if token.is_empty() {
+        return current;
+    }
+    match token.to_ascii_lowercase().as_str() {
+        "focus" | "focused" | "high" | "up" | "concentrate" => return 0.9,
+        "normal" | "mid" | "work" | "ok" => return 0.68,
+        "drop" | "low" | "down" | "distract" | "distracted" | "lost" => return 0.28,
+        other => {
+            if let Ok(n) = other.parse::<f64>() {
+                let v = if n > 1.0 { n / 100.0 } else { n };
+                return v.clamp(0.0, 1.0);
+            }
+        }
+    }
+    current
+}
+
+/// Deterministic xorshift noise in -1.0..=1.0 (no `rand` dependency).
+fn fake_noise(state: &mut u64) -> f64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    ((*state >> 11) as f64 / 9_007_199_254_740_992.0) * 2.0 - 1.0
+}
+
+fn fake_generator(running: Arc<AtomicBool>, shared: Arc<SharedState>, cb_tx: Sender<CallbackEvent>) {
+    use std::f64::consts::PI;
+    const FS: f64 = 250.0;
+    let dt = Duration::from_micros(4_000); // 4 ms -> 250 Hz
+    let control = fake_control_path();
+
+    let mut n: u64 = 0;
+    let mut pack: u32 = 0;
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut target = read_fake_target(&control, 0.85);
+    if !(0.0..=1.0).contains(&target) {
+        target = 0.85;
+    }
+    let mut level = target;
+    let mut last_ctrl = Instant::now() - Duration::from_secs(1);
+    let mut last_resist = Instant::now() - Duration::from_millis(500);
+
+    while running.load(Ordering::Relaxed) {
+        let loop_start = Instant::now();
+
+        if last_ctrl.elapsed() >= Duration::from_millis(100) {
+            target = read_fake_target(&control, target);
+            last_ctrl = Instant::now();
+        }
+        // Ease the raw focus level (~0.4 s); the engine applies further smoothing on top.
+        level += (target - level) * 0.01;
+        let l = level.clamp(0.0, 1.0);
+
+        match shared.mode.load(Ordering::Relaxed) {
+            MODE_SIGNAL => {
+                let t = n as f64 / FS;
+                // Beta rises with focus; alpha/theta rise when it drops.
+                let a_beta = 3.0 + 24.0 * l;
+                let a_alpha = 5.0 + 20.0 * (1.0 - l);
+                let a_theta = 3.0 + 10.0 * (1.0 - l);
+                let rhythm = |ph: f64| {
+                    a_beta * (2.0 * PI * 16.0 * t + ph).sin()
+                        + a_alpha * (2.0 * PI * 10.0 * t + ph * 0.7).sin()
+                        + a_theta * (2.0 * PI * 6.0 * t + ph * 1.3).sin()
+                };
+                // Occipital carry the rhythm; temporal stay near-noise so the bipolar
+                // derivation (O1-T3 / O2-T4) preserves spectral content instead of cancelling it.
+                let o1 = rhythm(0.0) + 4.0 * fake_noise(&mut rng);
+                let o2 = rhythm(0.6) + 4.0 * fake_noise(&mut rng);
+                let t3 = 3.0 * fake_noise(&mut rng);
+                let t4 = 3.0 * fake_noise(&mut rng);
+                let _ = cb_tx.try_send(CallbackEvent::Signal {
+                    pack_num: pack,
+                    marker: 0,
+                    t3_uv: t3,
+                    t4_uv: t4,
+                    o1_uv: o1,
+                    o2_uv: o2,
+                });
+                pack = pack.wrapping_add(1);
+            }
+            MODE_RESIST => {
+                if last_resist.elapsed() >= Duration::from_millis(200) {
+                    // ~8..12 kOhm -> healthy green contact in Fit Check.
+                    let ohm = |rng: &mut u64| 10_000.0 + 2_000.0 * fake_noise(rng);
+                    let _ = cb_tx.try_send(CallbackEvent::Resist {
+                        o1_ohm: ohm(&mut rng),
+                        o2_ohm: ohm(&mut rng),
+                        t3_ohm: ohm(&mut rng),
+                        t4_ohm: ohm(&mut rng),
+                    });
+                    last_resist = Instant::now();
+                }
+            }
+            _ => {}
+        }
+
+        n = n.wrapping_add(1);
+        let spent = loop_start.elapsed();
+        if spent < dt {
+            thread::sleep(dt - spent);
+        }
+    }
+}
+
+struct FakeGenerator {
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FakeGenerator {
+    fn start(shared: Arc<SharedState>, cb_tx: Sender<CallbackEvent>) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = Arc::clone(&running);
+        let handle = thread::Builder::new()
+            .name("focusglass-fake-eeg".to_string())
+            .spawn(move || fake_generator(worker_running, shared, cb_tx))
+            .ok();
+        Self { running, handle }
+    }
+
+    fn stop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+const FAKE_NAME: &str = "BrainBit 9-DEMO";
+const FAKE_ADDRESS: &str = "F0:CU:5F:FA:KE:01";
+const FAKE_SERIAL: &str = "DEMO-0001";
+
+fn fake_connected_status(mode: StreamMode) -> DeviceStatusResponse {
+    DeviceStatusResponse {
+        connected: true,
+        device_source: "bluetooth".to_string(),
+        connection_state: "connected".to_string(),
+        battery_percentage: 87,
+        device_name: FAKE_NAME.to_string(),
+        sampling_rate_hz: 250,
+        status_message: mode_status_message(mode, FAKE_NAME),
+        stream_mode: Some(mode.as_str().to_string()),
+        device_address: Some(FAKE_ADDRESS.to_string()),
+        serial_number: Some(FAKE_SERIAL.to_string()),
+        sdk_available: Some(true),
+    }
+}
+
+fn run_fake_worker(
+    cmd_rx: Receiver<WorkerCommand>,
+    shared: Arc<SharedState>,
+    app: AppHandle,
+    cb_tx: Sender<CallbackEvent>,
+) {
+    let mut generator: Option<FakeGenerator> = None;
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::Scan { reply, .. } => {
+                // A short pause so the UI "Scanning…" state is visible on camera.
+                thread::sleep(Duration::from_millis(600));
+                let _ = reply.send(Ok(BrainBitScanResponse {
+                    sdk_available: true,
+                    devices: vec![DiscoveredBrainBitDevice {
+                        name: FAKE_NAME.to_string(),
+                        address: FAKE_ADDRESS.to_string(),
+                        rssi: Some(-42),
+                        serial_number: Some(FAKE_SERIAL.to_string()),
+                        family: Some("BrainBit (demo)".to_string()),
+                    }],
+                    message: "Демо-режим: обнаружен виртуальный BrainBit.".to_string(),
+                }));
+            }
+            WorkerCommand::Connect {
+                initial_mode, reply, ..
+            } => {
+                shared.mode.store(initial_mode.as_u8(), Ordering::SeqCst);
+                if generator.is_none() {
+                    generator = Some(FakeGenerator::start(Arc::clone(&shared), cb_tx.clone()));
+                }
+                let status = fake_connected_status(initial_mode);
+                if let Ok(mut guard) = shared.status.lock() {
+                    *guard = status.clone();
+                }
+                let _ = app.emit(EVENT_BRAINBIT_STATUS, status.clone());
+                let _ = reply.send(Ok(status));
+            }
+            WorkerCommand::SetMode { mode, reply } => {
+                shared.mode.store(mode.as_u8(), Ordering::SeqCst);
+                let next = if let Ok(mut guard) = shared.status.lock() {
+                    guard.stream_mode = Some(mode.as_str().to_string());
+                    guard.status_message = mode_status_message(mode, &guard.device_name);
+                    guard.clone()
+                } else {
+                    fake_connected_status(mode)
+                };
+                let _ = app.emit(EVENT_BRAINBIT_STATUS, next.clone());
+                let _ = reply.send(Ok(next));
+            }
+            WorkerCommand::Disconnect { reply } => {
+                if let Some(mut running_gen) = generator.take() {
+                    running_gen.stop();
+                }
+                shared.mode.store(MODE_IDLE, Ordering::SeqCst);
+                if let Ok(mut resist) = shared.latest_resist.lock() {
+                    *resist = None;
+                }
+                let next = DeviceStatusResponse::bluetooth_ready();
+                if let Ok(mut guard) = shared.status.lock() {
+                    *guard = next.clone();
+                }
+                let _ = app.emit(EVENT_BRAINBIT_STATUS, next.clone());
+                let _ = reply.send(Ok(next));
+            }
+            WorkerCommand::Shutdown { reply } => {
+                if let Some(mut running_gen) = generator.take() {
+                    running_gen.stop();
+                }
+                let _ = reply.send(());
+                break;
+            }
+        }
+    }
+}
+
 /// Thread-safe, cheaply cloneable handle managed by Tauri for all BrainBit BLE actions.
 #[derive(Clone)]
 pub struct BrainBitDriver {
@@ -1193,18 +1459,24 @@ impl BrainBitDriver {
         resource_dir: Option<&Path>,
         recorder: Arc<EegDumpRecorder>,
     ) -> Self {
-        let (api, sdk_err) = match NeuroSdkApi::load(app_data_dir, resource_dir) {
-            Ok((loaded, path)) => {
-                eprintln!("[FocusGlass] Loaded NeuroSDK2 from {}", path.display());
-                (Some(Arc::new(loaded)), None)
-            }
-            Err(err) => {
-                eprintln!("[FocusGlass] NeuroSDK2 unavailable: {err}");
-                (None, Some(err))
+        let fake = fake_enabled();
+        let (api, sdk_err) = if fake {
+            eprintln!("[FocusGlass] FG_FAKE_BLE set — using the virtual BrainBit demo source.");
+            (None, None)
+        } else {
+            match NeuroSdkApi::load(app_data_dir, resource_dir) {
+                Ok((loaded, path)) => {
+                    eprintln!("[FocusGlass] Loaded NeuroSDK2 from {}", path.display());
+                    (Some(Arc::new(loaded)), None)
+                }
+                Err(err) => {
+                    eprintln!("[FocusGlass] NeuroSDK2 unavailable: {err}");
+                    (None, Some(err))
+                }
             }
         };
 
-        let sdk_available = api.is_some();
+        let sdk_available = fake || api.is_some();
         let initial_bt_status = if sdk_available {
             DeviceStatusResponse::bluetooth_ready()
         } else {
@@ -1232,7 +1504,14 @@ impl BrainBitDriver {
         let worker_shared = Arc::clone(&shared);
         let worker_recorder = Arc::clone(&recorder);
         let worker_cb_tx = cb_tx.clone();
-        let worker_handle = thread::Builder::new()
+        let worker_handle = if fake {
+            let fake_app = app;
+            thread::Builder::new()
+                .name("focusglass-brainbit-worker".to_string())
+                .spawn(move || run_fake_worker(cmd_rx, worker_shared, fake_app, worker_cb_tx))
+                .ok()
+        } else {
+            thread::Builder::new()
             .name("focusglass-brainbit-worker".to_string())
             .spawn(move || {
                 let mut ctx = WorkerContext {
@@ -1291,7 +1570,8 @@ impl BrainBitDriver {
                     }
                 }
             })
-            .ok();
+            .ok()
+        };
 
         Self {
             inner: Arc::new(BrainBitDriverInner {
