@@ -18,6 +18,7 @@ const state = {
   live: false,
   series: { metrics: ["conc", "relax"], points: [], bucket_ms: 1000 },
   raw: { channels: ["t3", "t4", "o1", "o2"], points: [], bucket_ms: 4 },
+  analysis: { points: [], step_sec: 1 }, // [ts, conc, relax, alpha_occ, beta, artifact]
   annotations: [],
   hover: null,     // {x,y} в пикселях
   drag: null,      // {x0,x1} при выделении
@@ -57,6 +58,9 @@ async function load() {
   if (state.mode === "raw") {
     const raw = await fetch(q(`api/raw?from=${state.from}&to=${state.to}&buckets=${buckets}`)).then(r => r.json());
     state.raw = raw;
+  } else if (state.mode === "an") {
+    const an = await fetch(q(`api/analysis?from=${state.from}&to=${state.to}`)).then(r => r.json());
+    state.analysis = an;
   } else {
     const series = await fetch(q(`api/series?from=${state.from}&to=${state.to}&buckets=${buckets}&metrics=conc,relax`)).then(r => r.json());
     state.series = series;
@@ -160,6 +164,8 @@ function draw() {
   // данные
   if (raw) {
     drawRaw(g);
+  } else if (state.mode === "an") {
+    drawAnalysis(g);
   } else {
     const pts = state.series.points;
     const mi = state.series.metrics;
@@ -192,7 +198,9 @@ function draw() {
   if (state.hover && !state.drag) drawCrosshair(g);
 
   // если точек нет
-  const nPts = raw ? state.raw.points.length : state.series.points.length;
+  const nPts = raw ? state.raw.points.length
+    : state.mode === "an" ? state.analysis.points.length
+    : state.series.points.length;
   if (!nPts) {
     ctx.fillStyle = "#8b97b0"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.font = "13px system-ui,sans-serif";
@@ -232,11 +240,46 @@ function drawRaw(g) {
   }
 }
 
+const AN_COLORS = { conc: "#00d2ff", relax: "#8b5cf6", alpha: "#10b981" };
+const AN_NAMES = ["", "Концентрация", "Релаксация", "Альфа (затылок)"];
+
+function drawAnalysis(g) {
+  const pts = state.analysis.points;
+  const stepMs = (state.analysis.step_sec || 1) * 1000;
+  const wpx = Math.max(1, stepMs / (state.to - state.from) * (g.px1 - g.px0));
+  // артефактные окна — красная заливка
+  ctx.fillStyle = "rgba(239,68,68,0.12)";
+  for (const p of pts) {
+    if (p[5]) {
+      const x = xFor(p[0], g);
+      ctx.fillRect(x - wpx / 2, g.py0, wpx, g.py1 - g.py0);
+    }
+  }
+  // линии: concentration(1), relaxation(2), alpha_occipital(3)
+  for (const [ci, col] of [[1, AN_COLORS.conc], [2, AN_COLORS.relax], [3, AN_COLORS.alpha]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = 1.6; ctx.lineJoin = "round"; ctx.beginPath();
+    let started = false;
+    for (const p of pts) {
+      const v = p[ci];
+      if (v == null) { started = false; continue; }
+      const x = xFor(p[0], g), y = yFor(v, g);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+}
+
 function updateLegend() {
   const el = document.getElementById("legendItems");
   if (state.mode === "raw") {
     el.innerHTML = RAW_NAMES.map((n, i) =>
       `<span style="margin-right:14px"><i style="background:${RAW_COLORS[i]}"></i>${n}, мкВ</span>`).join("");
+  } else if (state.mode === "an") {
+    el.innerHTML =
+      `<span style="margin-right:14px"><i style="background:${AN_COLORS.conc}"></i>Концентрация</span>` +
+      `<span style="margin-right:14px"><i style="background:${AN_COLORS.relax}"></i>Релаксация</span>` +
+      `<span style="margin-right:14px"><i style="background:${AN_COLORS.alpha}"></i>Альфа затыл.</span>` +
+      `<span style="margin-right:14px"><i style="background:#ef4444"></i>артефакт</span>`;
   } else {
     el.innerHTML =
       `<span style="margin-right:14px"><i style="background:${COLORS.conc}"></i>Концентрация, %</span>` +
@@ -249,7 +292,8 @@ function drawCrosshair(g) {
   if (x < g.px0 || x > g.px1) return;
   const ts = tsFor(x, g);
   const raw = state.mode === "raw";
-  const pts = raw ? state.raw.points : state.series.points;
+  const an = state.mode === "an";
+  const pts = raw ? state.raw.points : an ? state.analysis.points : state.series.points;
   let best = null, bd = Infinity;
   for (const p of pts) { const d = Math.abs(p[0] - ts); if (d < bd) { bd = d; best = p; } }
   ctx.strokeStyle = "rgba(255,255,255,.25)";
@@ -263,6 +307,10 @@ function drawCrosshair(g) {
         const av = best[1 + c * 3 + 2];
         if (av != null) { lines.push(`${RAW_NAMES[c]}: ${av.toFixed(1)}`); cols.push(RAW_COLORS[c]); }
       }
+    } else if (an) {
+      [[1, AN_COLORS.conc, "Конц"], [2, AN_COLORS.relax, "Релакс"], [3, AN_COLORS.alpha, "Альфа"]]
+        .forEach(([ci, col, nm]) => { if (best[ci] != null) { lines.push(`${nm}: ${best[ci].toFixed(0)}`); cols.push(col); } });
+      if (best[5]) { lines.push("⚠ артефакт"); cols.push("#ef4444"); }
     } else {
       state.series.metrics.forEach((m, i) => {
         const v = best[i + 1];
@@ -438,10 +486,12 @@ function setMode(m) {
   state.mode = m;
   document.getElementById("modeIdx").classList.toggle("active", m === "idx");
   document.getElementById("modeRaw").classList.toggle("active", m === "raw");
+  document.getElementById("modeAn").classList.toggle("active", m === "an");
   load();
 }
 document.getElementById("modeIdx").onclick = () => setMode("idx");
 document.getElementById("modeRaw").onclick = () => setMode("raw");
+document.getElementById("modeAn").onclick = () => setMode("an");
 
 const liveCb = document.getElementById("live");
 let liveTimer = null;

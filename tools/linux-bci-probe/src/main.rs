@@ -105,6 +105,13 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Время суток ЧЧ:ММ:СС (UTC) из epoch-мс — для подписи меток в окне.
+/// Точные метки времени (epoch-мс) пишутся в CSV и аннотации; это лишь подсказка.
+fn fmt_hms(ts_ms: i64) -> String {
+    let secs = ts_ms / 1000;
+    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+}
+
 #[derive(Clone)]
 struct Shared {
     log: VecDeque<String>,
@@ -123,6 +130,7 @@ struct Shared {
     resist: Channels,     // кОм (f64::INFINITY => разомкнуто)
     signal_samples: u64,
     resist_packets: u64,
+    connect_attempts: u64, // растёт на каждую завершённую попытку connect (для headless-ретрая)
     stream_started: Option<Instant>,
     last_signal_at: Option<Instant>,
     rings: [VecDeque<f32>; 4], // o1, o2, t3, t4 для спарклайнов
@@ -148,6 +156,7 @@ impl Default for Shared {
             resist: Channels::default(),
             signal_samples: 0,
             resist_packets: 0,
+            connect_attempts: 0,
             stream_started: None,
             last_signal_at: None,
             rings: [
@@ -607,6 +616,7 @@ impl Worker {
         let result = self.connect_inner(index);
         if let Ok(mut s) = self.shared.lock() {
             s.connecting = false;
+            s.connect_attempts += 1;
             if let Err(e) = &result {
                 s.log(format!("Подключение не удалось: {e}"));
             }
@@ -719,10 +729,13 @@ impl Worker {
             mode: Mode::Idle,
         };
 
-        // Стартуем в режиме сопротивления (проверка посадки), как основное приложение.
+        // Обычно стартуем в режиме сопротивления (проверка посадки). Но для
+        // headless-потока сигнала (FG_START_SIGNAL) заходим сразу в Signal —
+        // переход resist->signal на классическом BrainBit иногда не запускает поток.
         let start = COMMAND_START_RESIST;
         let supported = unsafe { (api.is_supported_command_sensor)(sensor, start) };
-        let initial = if supported == 0 { Mode::Signal } else { Mode::Resist };
+        let want_signal = std::env::var_os("FG_START_SIGNAL").is_some();
+        let initial = if want_signal || supported == 0 { Mode::Signal } else { Mode::Resist };
         if let Err(e) = self.apply_mode(api, &mut session, initial) {
             self.close_session(api, session);
             return Err(e);
@@ -1007,6 +1020,15 @@ struct ProbeApp {
     shared: Arc<Mutex<Shared>>,
     tx: Sender<UiCmd>,
     scan_secs: u64,
+    rec_cmd_tx: Sender<RecCmd>,
+    sample_tx: Sender<StreamSample>,
+    recording: bool,
+    csv_path: String,
+    srv_url: String,
+    srv_token: String,
+    stream_on: bool,
+    label_input: String,
+    markers: Vec<Marker>,
 }
 
 impl eframe::App for ProbeApp {
@@ -1174,6 +1196,101 @@ impl ProbeApp {
                 ui.label(egui::RichText::new("Поток не запущен.").weak());
             }
         }
+
+        ui.separator();
+        self.draw_recording(ui, snap);
+    }
+
+    fn draw_recording(&mut self, ui: &mut egui::Ui, snap: &Shared) {
+        ui.label(egui::RichText::new("Запись (CSV + стрим + отрезки)").strong());
+
+        ui.horizontal(|ui| {
+            ui.label("CSV:");
+            ui.add_enabled(
+                !self.recording,
+                egui::TextEdit::singleline(&mut self.csv_path).desired_width(360.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled(!self.recording, egui::Checkbox::new(&mut self.stream_on, "Стрим на сервер"));
+            ui.add_enabled(
+                !self.recording && self.stream_on,
+                egui::TextEdit::singleline(&mut self.srv_url).desired_width(260.0),
+            );
+        });
+
+        ui.horizontal(|ui| {
+            if !self.recording {
+                if ui.button("⏺ Старт записи").clicked() {
+                    let _ = self.tx.send(UiCmd::SetMode(Mode::Signal));
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.stream_tx = Some(self.sample_tx.clone());
+                    }
+                    let url = if self.stream_on && !self.srv_url.trim().is_empty() {
+                        Some(self.srv_url.trim().to_string())
+                    } else {
+                        None
+                    };
+                    let token = if self.srv_token.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.srv_token.trim().to_string())
+                    };
+                    let _ = self.rec_cmd_tx.send(RecCmd::Start {
+                        csv: self.csv_path.clone(),
+                        url,
+                        token,
+                    });
+                    self.markers.clear();
+                    self.recording = true;
+                }
+            } else {
+                if ui
+                    .add(egui::Button::new("⏹ Стоп").fill(egui::Color32::from_rgb(0xEF, 0x44, 0x44)))
+                    .clicked()
+                {
+                    let _ = self.rec_cmd_tx.send(RecCmd::Stop);
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.stream_tx = None;
+                    }
+                    self.recording = false;
+                }
+                ui.colored_label(
+                    egui::Color32::from_rgb(0xEF, 0x44, 0x44),
+                    format!("● пишется, отсчётов: {}", snap.signal_samples),
+                );
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Чем занят:");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.label_input)
+                    .desired_width(260.0)
+                    .hint_text("напр. код-ревью"),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked = ui.button("＋ Отрезок").clicked();
+            if (clicked || enter) && self.recording {
+                let label = self.label_input.trim().to_string();
+                if !label.is_empty() {
+                    let ts = now_ms();
+                    let _ = self.rec_cmd_tx.send(RecCmd::Marker { ts, label: label.clone() });
+                    self.markers.push(Marker { ts, label });
+                    self.label_input.clear();
+                }
+            }
+        });
+        if !self.recording {
+            ui.label(egui::RichText::new("Отрезки доступны во время записи.").small().weak());
+        }
+        if !self.markers.is_empty() {
+            ui.label(egui::RichText::new("Отрезки (последние):").small().weak());
+            for m in self.markers.iter().rev().take(8) {
+                ui.label(egui::RichText::new(format!("• {} — {}", fmt_hms(m.ts), m.label)).small());
+            }
+        }
     }
 
     fn draw_resist(&self, ui: &mut egui::Ui, snap: &Shared) {
@@ -1276,6 +1393,175 @@ fn draw_sparkline(ui: &mut egui::Ui, ring: &VecDeque<f32>, color: egui::Color32)
     painter.add(egui::Shape::line(points, egui::Stroke::new(1.2_f32, color)));
 }
 
+// ---------------------------------------------------------------------------
+// Запись: локальный CSV сырья 250 Гц + стрим на сервер + метки-отрезки.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Marker {
+    ts: i64,
+    label: String,
+}
+
+enum RecCmd {
+    Start { csv: String, url: Option<String>, token: Option<String> },
+    Marker { ts: i64, label: String }, // граница отрезка (блок)
+    Event { ts: i64, label: String },  // точечное событие (моргание/сжатие)
+    Stop,
+}
+
+fn http_post_json(agent: &ureq::Agent, url: &str, body: &str) -> bool {
+    agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_string(body)
+        .is_ok()
+}
+
+fn send_segment(
+    agent: &ureq::Agent,
+    url: &Option<String>,
+    token: &Option<String>,
+    start: i64,
+    end: i64,
+    label: &str,
+    shared: &Arc<Mutex<Shared>>,
+) {
+    let Some(u) = url else { return };
+    let q = token.as_ref().map(|t| format!("?k={t}")).unwrap_or_default();
+    let ann = format!("{}/api/annotations{q}", u.trim_end_matches('/'));
+    let body = format!("{{\"start\":{start},\"end\":{end},\"text\":{label:?}}}");
+    let ok = http_post_json(agent, &ann, &body);
+    if let Ok(mut s) = shared.lock() {
+        s.log(if ok {
+            format!("Отрезок на график: {label}")
+        } else {
+            format!("Отрезок в CSV (сервер недоступен): {label}")
+        });
+    }
+}
+
+/// Фоновый писатель: тянет отсчёты из канала, пишет CSV и шлёт батчи на сервер.
+fn recorder_thread(
+    samples: Receiver<StreamSample>,
+    cmds: Receiver<RecCmd>,
+    shared: Arc<Mutex<Shared>>,
+) {
+    use std::io::Write as _;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    let mut csv: Option<std::io::BufWriter<std::fs::File>> = None;
+    let mut markers_path: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut batch: Vec<StreamSample> = Vec::new();
+    let mut seg: Option<Marker> = None;
+    let mut recording = false;
+    let mut last_flush = Instant::now();
+
+    let log = |m: String| {
+        if let Ok(mut s) = shared.lock() {
+            s.log(m);
+        }
+    };
+
+    loop {
+        while let Ok(cmd) = cmds.try_recv() {
+            match cmd {
+                RecCmd::Start { csv: path, url: u, token: t } => match std::fs::File::create(&path) {
+                    Ok(mut f) => {
+                        let _ = writeln!(f, "ts_ms,t3,t4,o1,o2");
+                        csv = Some(std::io::BufWriter::new(f));
+                        let mp = format!("{path}.markers.csv");
+                        if let Ok(mut mf) = std::fs::File::create(&mp) {
+                            let _ = writeln!(mf, "ts_ms,label");
+                        }
+                        markers_path = Some(mp);
+                        url = u;
+                        token = t;
+                        seg = None;
+                        batch.clear();
+                        recording = true;
+                        log(format!("Запись начата: {path}"));
+                    }
+                    Err(e) => log(format!("CSV не открылся: {e}")),
+                },
+                RecCmd::Marker { ts, label } => {
+                    if let Some(prev) = seg.take() {
+                        send_segment(&agent, &url, &token, prev.ts, ts, &prev.label, &shared);
+                    }
+                    if let Some(mp) = &markers_path {
+                        if let Ok(mut mf) = std::fs::OpenOptions::new().append(true).open(mp) {
+                            let _ = writeln!(mf, "{ts},{}", label.replace(',', ";"));
+                        }
+                    }
+                    log(format!("Метка: {label}"));
+                    seg = Some(Marker { ts, label });
+                }
+                RecCmd::Event { ts, label } => {
+                    // точечное событие: в markers.csv + короткая аннотация на график
+                    if let Some(mp) = &markers_path {
+                        if let Ok(mut mf) = std::fs::OpenOptions::new().append(true).open(mp) {
+                            let _ = writeln!(mf, "{ts},{}", label.replace(',', ";"));
+                        }
+                    }
+                    send_segment(&agent, &url, &token, ts, ts + 400, &label, &shared);
+                }
+                RecCmd::Stop => {
+                    if let Some(prev) = seg.take() {
+                        send_segment(&agent, &url, &token, prev.ts, now_ms(), &prev.label, &shared);
+                    }
+                    if let Some(mut w) = csv.take() {
+                        let _ = w.flush();
+                    }
+                    recording = false;
+                    log("Запись остановлена".into());
+                }
+            }
+        }
+
+        while let Ok(s) = samples.try_recv() {
+            if !recording {
+                continue;
+            }
+            if let Some(w) = csv.as_mut() {
+                let _ = writeln!(w, "{},{:.2},{:.2},{:.2},{:.2}", s.ts, s.t3, s.t4, s.o1, s.o2);
+            }
+            if url.is_some() {
+                batch.push(s);
+            }
+        }
+
+        if recording && url.is_some() && !batch.is_empty() && last_flush.elapsed() >= Duration::from_secs(1) {
+            let u = url.as_ref().unwrap();
+            let q = token.as_ref().map(|t| format!("?k={t}")).unwrap_or_default();
+            let ingest = format!("{}/api/ingest{q}", u.trim_end_matches('/'));
+            let mut body = String::from("[");
+            for (i, s) in batch.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"ts\":{},\"t3\":{:.2},\"t4\":{:.2},\"o1\":{:.2},\"o2\":{:.2},\"session\":\"ble\",\"device\":\"BrainBit\"}}",
+                    s.ts, s.t3, s.t4, s.o1, s.o2
+                ));
+            }
+            body.push(']');
+            if !http_post_json(&agent, &ingest, &body) {
+                log("стрим: пачка не ушла (CSV пишется локально)".into());
+            }
+            batch.clear(); // CSV — источник истины; серверный стрим best-effort
+            last_flush = Instant::now();
+        }
+
+        if let Some(w) = csv.as_mut() {
+            let _ = w.flush(); // периодический флаш — не терять данные при сбое
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Ищет каталог `neurosdk2-deps` рядом с найденной `libneurosdk2.so`.
 fn vendored_deps_dir() -> Option<std::path::PathBuf> {
     for p in candidate_library_paths(None, None) {
@@ -1365,6 +1651,11 @@ fn run_stream_and_exit() -> ! {
     use std::io::Write;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let name_filter = arg_value(&args, "--device");
+    let resist_mode = args.iter().any(|a| a == "--resist");
+    if !resist_mode {
+        // подключаться сразу в режиме сигнала (обрабатывается в connect_inner)
+        std::env::set_var("FG_START_SIGNAL", "1");
+    }
     let scan_secs: u64 = arg_value(&args, "--scan-secs")
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
@@ -1429,26 +1720,83 @@ fn run_stream_and_exit() -> ! {
         logln(&format!("подключаюсь к #{idx} {dev_name}…"));
         let _ = tx.send(UiCmd::Connect(idx));
 
-        // ждём подключения до ~20с
-        for _ in 0..100 {
-            if shared.lock().map(|s| s.connected_name.is_some()).unwrap_or(false) {
-                connected = true;
-                break 'outer;
+        // Ждём результат по счётчику попыток (без гонки с мгновенным флагом):
+        // как только connect() завершился (attempts вырос) и мы не подключены —
+        // сразу следующий цикл. 108 приходит за миллисекунды, так что это быстро.
+        let start_attempts = shared.lock().map(|s| s.connect_attempts).unwrap_or(0);
+        for _ in 0..300 {
+            thread::sleep(Duration::from_millis(100));
+            let (conn, attempts) = shared
+                .lock()
+                .map(|s| (s.connected_name.is_some(), s.connect_attempts))
+                .unwrap_or((false, start_attempts));
+            if conn {
+                if resist_mode {
+                    connected = true;
+                    break 'outer;
+                }
+                // Сигнал: включаем и ПРОВЕРЯЕМ, что поток реально пошёл.
+                // StartSignal иногда проходит, а данные не идут — тогда
+                // переподключаемся (свежий connect обычно отдаёт поток).
+                logln("включаю сигнал 250 Гц…");
+                let base = shared.lock().map(|s| s.signal_samples).unwrap_or(0);
+                let _ = tx.send(UiCmd::SetMode(Mode::Signal));
+                let mut flowing = false;
+                for _ in 0..50 {
+                    thread::sleep(Duration::from_millis(200));
+                    let n = shared.lock().map(|s| s.signal_samples).unwrap_or(0);
+                    if n > base + 10 {
+                        flowing = true;
+                        break;
+                    }
+                    if !shared.lock().map(|s| s.connected_name.is_some()).unwrap_or(false) {
+                        break; // связь отвалилась
+                    }
+                }
+                if flowing {
+                    connected = true;
+                    logln("сигнал пошёл, пишу NDJSON в stdout (Ctrl+C — стоп)");
+                    break 'outer;
+                }
+                logln("сигнал не пошёл — переподключаюсь");
+                let _ = tx.send(UiCmd::Disconnect);
+                thread::sleep(Duration::from_millis(1200));
+                continue 'outer;
             }
-            thread::sleep(Duration::from_millis(200));
+            if attempts > start_attempts {
+                break; // попытка завершилась неудачей → быстрый ретрай
+            }
         }
-        for l in grab_log(3).into_iter().rev() {
-            logln(&format!("  worker: {l}"));
+        if let Some(l) = grab_log(1).into_iter().next() {
+            logln(&format!("  {l}"));
         }
-        logln("подключение не удалось, повтор…");
     }
     if !connected {
         logln("устройство так и не подключилось");
         std::process::exit(3);
     }
 
-    logln("включаю сигнал 250 Гц, пишу NDJSON в stdout (Ctrl+C — стоп)");
-    let _ = tx.send(UiCmd::SetMode(Mode::Signal));
+    if resist_mode {
+        // Остаёмся в режиме сопротивления (подключение стартует именно в нём) и
+        // печатаем кОм по электродам: меньше — лучше контакт. Ctrl+C — стоп.
+        logln("РЕЖИМ СОПРОТИВЛЕНИЯ: кОм по электродам (меньше = лучше). Ctrl+C — стоп.");
+        eprintln!("[resist] смачивание/прижатие электродов снижает значения; ∞ = нет контакта");
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let c = match shared.lock() {
+                Ok(s) => s.resist.clone(),
+                Err(_) => continue,
+            };
+            let f = |v: f64| if v.is_finite() { format!("{:>6.0}", v) } else { "     ∞".to_string() };
+            let q = |v: f64| if v <= 800.0 { "✓" } else if v <= 3000.0 { "~" } else { "✗" };
+            eprintln!(
+                "[resist] T3 {}{}  T4 {}{}  O1 {}{}  O2 {}{}  (кОм)",
+                f(c.t3), q(c.t3), f(c.t4), q(c.t4), f(c.o1), q(c.o1), f(c.o2), q(c.o2)
+            );
+        }
+    }
+
+    // Сигнал уже включён и подтверждён потоком в цикле выше.
 
     let stdout = std::io::stdout();
     let mut last_status = Instant::now();
@@ -1463,10 +1811,10 @@ fn run_stream_and_exit() -> ! {
         }
         if last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
-            let (batt, conn, samples, started) = shared
+            let (batt, conn, samples, resist_n, started) = shared
                 .lock()
-                .map(|s| (s.battery, s.conn_state, s.signal_samples, s.stream_started))
-                .unwrap_or((None, None, 0, None));
+                .map(|s| (s.battery, s.conn_state, s.signal_samples, s.resist_packets, s.stream_started))
+                .unwrap_or((None, None, 0, 0, None));
             let rate = started
                 .map(|t| {
                     let secs = t.elapsed().as_secs_f64();
@@ -1477,11 +1825,13 @@ fn run_stream_and_exit() -> ! {
             let mut o = stdout.lock();
             let _ = writeln!(
                 o,
-                "{{\"type\":\"status\",\"ts\":{},\"connected\":{},\"battery\":{},\"rate_hz\":{:.0},\"device\":{:?}}}",
+                "{{\"type\":\"status\",\"ts\":{},\"connected\":{},\"battery\":{},\"rate_hz\":{:.0},\"sig_n\":{},\"res_n\":{},\"device\":{:?}}}",
                 now_ms(),
                 in_range,
                 batt.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
                 rate,
+                samples,
+                resist_n,
                 dev_name
             );
         }
@@ -1505,10 +1855,31 @@ fn main() -> eframe::Result<()> {
     let worker = Worker::new(worker_shared);
     let handle = thread::spawn(move || worker.run(rx));
 
+    // Поток-писатель: CSV + стрим на сервер + отрезки.
+    let (rec_cmd_tx, rec_cmd_rx) = mpsc::channel::<RecCmd>();
+    let (sample_tx, sample_rx) = mpsc::channel::<StreamSample>();
+    let rec_shared = Arc::clone(&shared);
+    thread::spawn(move || recorder_thread(sample_rx, rec_cmd_rx, rec_shared));
+
+    // Значения по умолчанию для записи.
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let csv_path = format!("{home}/brainbit-{}.csv", now_ms() / 1000);
+    let token_file = format!("{home}/.config/focusglass-pulse.token");
+    let srv_token = std::fs::read_to_string(&token_file).unwrap_or_default().trim().to_string();
+
     let app = ProbeApp {
         shared,
         tx: tx.clone(),
         scan_secs: 4,
+        rec_cmd_tx,
+        sample_tx,
+        recording: false,
+        csv_path,
+        srv_url: "https://rnd.y2k.rest/brainbit".to_string(),
+        srv_token,
+        stream_on: true,
+        label_input: String::new(),
+        markers: Vec::new(),
     };
 
     let native = eframe::NativeOptions {

@@ -286,7 +286,12 @@ class Agent:
             if use_sim:
                 self.sim_source()
             else:
-                for line in sys.stdin:
+                # readline(), а не "for line in sys.stdin": последнее держит
+                # read-ahead буфер и задерживает строки из пайпа демки.
+                while True:
+                    line = sys.stdin.readline()
+                    if not line:
+                        break
                     self.ingest_line(line)
         except KeyboardInterrupt:
             pass

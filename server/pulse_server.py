@@ -32,6 +32,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import eeg_dsp  # общий DSP (ритмы/индексы/артефакты) — та же логика, что в CLI
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, "static")
 
@@ -129,6 +131,15 @@ class DB:
             vals = [None if v is None else round(v, 2) for v in r[1:]]
             pts.append([r[0]] + vals)  # [t, min3,max3,avg3, min4,max4,avg4, ...]
         return {"channels": chans, "bucket_ms": bucket, "points": pts}
+
+    def raw_rows(self, t_from, t_to):
+        """Сырые отсчёты (ts,t3,t4,o1,o2) в диапазоне — для DSP-анализа."""
+        sql = (
+            "SELECT ts,t3,t4,o1,o2 FROM samples "
+            "WHERE ts>=? AND ts<? AND t3 IS NOT NULL ORDER BY ts"
+        )
+        with self.lock:
+            return self.conn.execute(sql, (t_from, t_to)).fetchall()
 
     def get_annotations(self, t_from, t_to):
         sql = (
@@ -335,6 +346,28 @@ class HttpHandler(BaseHTTPRequestHandler):
             t_to = int(qs.get("to", [now])[0])
             buckets = int(qs.get("buckets", [800])[0])
             self._send_json(self._db().raw(t_from, t_to, buckets))
+            return
+        if path == "/api/analysis":
+            now = int(time.time() * 1000)
+            t_from = int(qs.get("from", [now - 3600_000])[0])
+            t_to = int(qs.get("to", [now])[0])
+            rows = self._db().raw_rows(t_from, t_to)
+            # адаптивный шаг: не больше ~1200 окон на запрос
+            span = max(1, t_to - t_from)
+            step = max(0.5, span / 1000.0 / 1200.0)
+            series = eeg_dsp.analyze_series(rows, window_sec=2.0, step_sec=step)
+            pts = [
+                [
+                    m["ts"],
+                    m["concentration"],
+                    m["relaxation"],
+                    m["alpha_occipital"],
+                    m["bands"]["beta"],
+                    1 if m["artifact"] else 0,
+                ]
+                for m in series
+            ]
+            self._send_json({"step_sec": round(step, 2), "points": pts})
             return
         if path == "/api/annotations":
             now = int(time.time() * 1000)
