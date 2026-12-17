@@ -21,6 +21,7 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+#[cfg(windows)]
 use std::thread;
 use std::time::{Duration, Instant};
 

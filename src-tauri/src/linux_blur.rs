@@ -1067,7 +1067,7 @@ fn dim_buffer(width: u32, height: u32, opacity: f64) -> WorkerResult<(File, i32,
         let _ = ctx.paint();
 
         // Centred cue, fading in with the dim.
-        let card = (((a - 0.12) / 0.30).clamp(0.0, 1.0)) as f64;
+        let card = ((a - 0.12) / 0.30).clamp(0.0, 1.0);
         if card > 0.01 {
             let (cx, cy) = (width as f64 / 2.0, height as f64 / 2.0);
             let fs = (height as f64 * 0.026).clamp(16.0, 40.0);

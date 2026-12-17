@@ -175,7 +175,6 @@ fn build_linux_overlay(app: &AppHandle, spec: &OverlaySpec) -> AppResult<()> {
 /// became a layer window (false ⇒ caller keeps the plain-toplevel fallback).
 #[cfg(target_os = "linux")]
 fn promote_overlay_to_layer_shell(window: &WebviewWindow, spec: &OverlaySpec) -> Result<bool, String> {
-    use gtk::prelude::*;
     use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
     let gtk_window = window
@@ -233,7 +232,6 @@ fn layer_output_for(
 /// itself (which maps to `wl_surface.set_input_region` with an empty region).
 #[cfg(target_os = "linux")]
 fn make_overlay_input_transparent(window: &WebviewWindow) {
-    use gtk::gdk::prelude::*;
     use gtk::prelude::*;
 
     // Empty input region => the surface receives no pointer/touch; events fall through

@@ -1211,7 +1211,7 @@ fn read_fake_target(path: &std::path::Path, current: f64) -> f64 {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return current;
     };
-    let token = raw.trim().split_whitespace().next().unwrap_or("");
+    let token = raw.split_whitespace().next().unwrap_or("");
     if token.is_empty() {
         return current;
     }
@@ -1293,18 +1293,16 @@ fn fake_generator(running: Arc<AtomicBool>, shared: Arc<SharedState>, cb_tx: Sen
                 });
                 pack = pack.wrapping_add(1);
             }
-            MODE_RESIST => {
-                if last_resist.elapsed() >= Duration::from_millis(200) {
-                    // ~8..12 kOhm -> healthy green contact in Fit Check.
-                    let ohm = |rng: &mut u64| 10_000.0 + 2_000.0 * fake_noise(rng);
-                    let _ = cb_tx.try_send(CallbackEvent::Resist {
-                        o1_ohm: ohm(&mut rng),
-                        o2_ohm: ohm(&mut rng),
-                        t3_ohm: ohm(&mut rng),
-                        t4_ohm: ohm(&mut rng),
-                    });
-                    last_resist = Instant::now();
-                }
+            MODE_RESIST if last_resist.elapsed() >= Duration::from_millis(200) => {
+                // ~8..12 kOhm -> healthy green contact in Fit Check.
+                let ohm = |rng: &mut u64| 10_000.0 + 2_000.0 * fake_noise(rng);
+                let _ = cb_tx.try_send(CallbackEvent::Resist {
+                    o1_ohm: ohm(&mut rng),
+                    o2_ohm: ohm(&mut rng),
+                    t3_ohm: ohm(&mut rng),
+                    t4_ohm: ohm(&mut rng),
+                });
+                last_resist = Instant::now();
             }
             _ => {}
         }

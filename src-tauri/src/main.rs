@@ -3,12 +3,16 @@
 
 mod bci;
 mod commands;
+// Windows-targeted feature modules: their foreground-window / screen-capture surface
+// is exercised on Windows (and in tests), so it reads as dead code on a Linux bin build.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod distraction;
 mod error;
 #[cfg(target_os = "linux")]
 mod linux_blur;
 mod network_bridge;
 mod overlay;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod screen_blur;
 mod storage;
 mod tray;
